@@ -31,6 +31,29 @@ type mockManager struct {
 	err error
 	obs observer.BaseObserver
 	res chan monitor.Condition
+	// insights holds the active insights.
+	insights map[monitor.Insight]struct{}
+	// setInsights counts SetInsight calls, so a test can distinguish a
+	// reconcile that published nothing from no reconcile at all.
+	setInsights int
+}
+
+// checkEthtoolErr runs one check, for a test that only asserts its error.
+func checkEthtoolErr(m *ethtoolMonitor, interfaceName string, stats map[string]int) error {
+	_, err := m.checkEthtool(interfaceName, stats)
+	return err
+}
+
+func (m *mockManager) SetInsight(insight monitor.Insight, active bool) {
+	if m.insights == nil {
+		m.insights = map[monitor.Insight]struct{}{}
+	}
+	if active {
+		m.insights[insight] = struct{}{}
+	} else {
+		delete(m.insights, insight)
+	}
+	m.setInsights++
 }
 
 type mockExec struct {
@@ -71,6 +94,7 @@ func (m *mockManager) Notify(ctx context.Context, condition monitor.Condition) e
 
 // failingNotifyManager returns a distinct error from every Notify call.
 type failingNotifyManager struct {
+	monitor.Manager
 	errs []error
 }
 
@@ -341,9 +365,11 @@ func TestNetworkingPeriodic(t *testing.T) {
 		if !assert.NoError(t, err) {
 			return
 		}
-		ethtoolMonitor.checkEthtool("ens5", stats)
+		if !assert.NoError(t, checkEthtoolErr(ethtoolMonitor, "ens5", stats)) {
+			return
+		}
 		stats[BandwidthInExceeded] = stats[BandwidthInExceeded] + 5000
-		if !assert.NoError(t, ethtoolMonitor.checkEthtool("ens5", stats)) {
+		if !assert.NoError(t, checkEthtoolErr(ethtoolMonitor, "ens5", stats)) {
 			return
 		}
 		select {
@@ -369,7 +395,7 @@ func TestNetworkingPeriodic(t *testing.T) {
 		for k, v := range baseline {
 			spiked[k] = v
 		}
-		for statKey := range statLimiterConstructors {
+		for statKey := range statThresholds {
 			spiked[statKey] = baseline[statKey] + 100000
 		}
 
@@ -383,9 +409,9 @@ func TestNetworkingPeriodic(t *testing.T) {
 
 		mockManager := &mockManager{
 			obs: observer.BaseObserver{},
-			res: make(chan monitor.Condition, len(statLimiterConstructors)),
+			res: make(chan monitor.Condition, len(statThresholds)),
 		}
-		handler := ethtoolTickHandler(mockManager, fakeReader)
+		handler := ethtoolTickHandler(context.Background(), makeEthtoolMonitor(mockManager), fakeReader)
 
 		require.NoError(t, handler(time.Now())) // tick 1: establishes baseline
 		require.NoError(t, handler(time.Now())) // tick 2: should detect spike
@@ -426,16 +452,16 @@ func TestNetworkingPeriodic(t *testing.T) {
 		}
 		spike := func(iface string) {
 			stats[BandwidthInExceeded] += 100000
-			require.NoError(t, ethtoolMonitor.checkEthtool(iface, stats))
+			require.NoError(t, checkEthtoolErr(ethtoolMonitor, iface, stats))
 		}
 
-		require.NoError(t, ethtoolMonitor.checkEthtool("ens5", stats)) // baseline
-		require.NoError(t, ethtoolMonitor.checkEthtool("ens6", stats)) // baseline
+		require.NoError(t, checkEthtoolErr(ethtoolMonitor, "ens5", stats)) // baseline
+		require.NoError(t, checkEthtoolErr(ethtoolMonitor, "ens6", stats)) // baseline
 
 		spike("ens5")
 		assert.Equal(t, []string{"BandwidthInExceeded"}, drain(), "first spike should be reported")
 
-		now = now.Add(interfaceMonitorPeriod)
+		now = now.Add(ethtoolMonitorPeriod)
 		spike("ens5")
 		assert.Empty(t, drain(), "spike within the re-notify interval should be suppressed")
 
@@ -455,13 +481,13 @@ func TestNetworkingPeriodic(t *testing.T) {
 
 		mgr := &failingNotifyManager{}
 		ethtoolMonitor := makeEthtoolMonitor(mgr)
-		require.NoError(t, ethtoolMonitor.checkEthtool("ens5", stats)) // baseline
-		for statKey := range statLimiterConstructors {
+		require.NoError(t, checkEthtoolErr(ethtoolMonitor, "ens5", stats)) // baseline
+		for statKey := range statThresholds {
 			stats[statKey] += 100000
 		}
 
-		err = ethtoolMonitor.checkEthtool("ens5", stats)
-		require.Len(t, mgr.errs, len(statLimiterConstructors))
+		err = checkEthtoolErr(ethtoolMonitor, "ens5", stats)
+		require.Len(t, mgr.errs, len(statThresholds))
 		for _, notifyErr := range mgr.errs {
 			assert.ErrorIs(t, err, notifyErr, "every Notify error should be returned, not just the last")
 		}
