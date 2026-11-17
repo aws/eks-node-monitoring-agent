@@ -20,6 +20,7 @@ import (
 )
 
 type mockManager struct {
+	monitor.Manager
 	err       error
 	notifyErr error
 	obs       observer.BaseObserver
