@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/cache"
@@ -385,7 +388,7 @@ func TestNetworkingPeriodic(t *testing.T) {
 			obs: observer.BaseObserver{},
 			res: make(chan monitor.Condition, len(statLimiterConstructors)),
 		}
-		handler := ethtoolTickHandler(mockManager, fakeReader)
+		handler := ethtoolTickHandler(mockManager, logr.Discard(), fakeReader)
 
 		require.NoError(t, handler(time.Now())) // tick 1: establishes baseline
 		require.NoError(t, handler(time.Now())) // tick 2: should detect spike
@@ -455,7 +458,7 @@ func TestNetworkingPeriodic(t *testing.T) {
 		stats, err := parseEthtool(ethtoolBytes)
 		require.NoError(t, err)
 		m := makeEthtoolMonitor(mgr)
-		m.interfaceDriver = func(string) string { return enaDriverName }
+		m.interfaceDriver = func(string) (string, error) { return enaDriverName, nil }
 		now := time.Now()
 		m.now = func() time.Time { return now }
 		return m, stats, &now
@@ -598,12 +601,50 @@ func TestNetworkingPeriodic(t *testing.T) {
 	t.Run("ENAResetSkipsInterfacesNotBoundToENA", func(t *testing.T) {
 		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
 		m, stats, _ := newENAResetMonitor(t, mgr)
-		m.interfaceDriver = func(string) string { return "mlx5_core" }
+		m.interfaceDriver = func(string) (string, error) { return "mlx5_core", nil }
 		require.NoError(t, m.checkENAResets("eth1", stats))
 		stats["tx_timeout"] = 1
 		require.NoError(t, m.checkENAResets("eth1", stats))
 		assert.Empty(t, mgr.res)
 		assert.Empty(t, m.enaResetReported)
+	})
+
+	t.Run("ENAResetLogsUnexpectedlySkippedInterfacesOnce", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
+		m, enaStats, _ := newENAResetMonitor(t, mgr)
+		var logged []string
+		m.log = funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+		drivers := map[string]struct {
+			driver string
+			err    error
+		}{
+			"lo":       {"", fs.ErrNotExist},
+			"eni1234":  {"", fs.ErrNotExist},
+			"ens5":     {"", fs.ErrNotExist},   // ENA stats, but no driver link: sysfs not readable
+			"ens6":     {"", fs.ErrPermission}, // read failed for another reason
+			"enp125s0": {"mlx5_core", nil},     // another NIC driver, without ENA stats
+		}
+		m.interfaceDriver = func(name string) (string, error) { return drivers[name].driver, drivers[name].err }
+		statsFor := map[string]map[string]int{
+			"lo":       {},
+			"eni1234":  {"peer_ifindex": 3},
+			"ens5":     enaStats,
+			"ens6":     {},
+			"enp125s0": {"rx_packets": 1},
+		}
+
+		for i := 0; i < 2; i++ {
+			for name, stats := range statsFor {
+				require.NoError(t, m.checkENAResets(name, stats))
+			}
+		}
+		require.Len(t, logged, 2, "only ens5 and ens6 should be logged, and only once each")
+		joined := strings.Join(logged, "\n")
+		assert.Contains(t, joined, `"interface"="ens5"`)
+		assert.Contains(t, joined, "reports ENA stats but is not bound to the ena driver")
+		assert.Contains(t, joined, `"interface"="ens6"`)
+		assert.Contains(t, joined, "failed to read the interface driver")
+		assert.Empty(t, mgr.res)
 	})
 
 	t.Run("EthtoolCheckJoinsAllNotifyErrors", func(t *testing.T) {
@@ -912,9 +953,14 @@ func TestSysfsInterfaceDriver(t *testing.T) {
 	// a virtual interface such as lo has no device link.
 	require.NoError(t, os.MkdirAll(filepath.Join(netDir, "lo"), 0o755))
 
-	assert.Equal(t, enaDriverName, sysfsInterfaceDriver("ens5"), "the driver should be read under the host root")
-	assert.Empty(t, sysfsInterfaceDriver("lo"), "an interface without a device has no driver")
-	assert.Empty(t, sysfsInterfaceDriver("missing0"), "a missing interface has no driver")
+	driver, err := sysfsInterfaceDriver("ens5")
+	require.NoError(t, err)
+	assert.Equal(t, enaDriverName, driver, "the driver should be read under the host root")
+	for _, name := range []string{"lo", "missing0"} {
+		driver, err := sysfsInterfaceDriver(name)
+		assert.Empty(t, driver, "%s has no driver", name)
+		assert.True(t, os.IsNotExist(err), "%s should report a missing driver link, got %v", name, err)
+	}
 }
 
 func TestHandleMACAddressPolicy(t *testing.T) {

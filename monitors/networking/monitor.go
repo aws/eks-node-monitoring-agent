@@ -265,7 +265,7 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 	}
 
 	for _, handler := range []interface{ Start(context.Context) error }{
-		util.NewChannelHandler(ethtoolTickHandler(mgr, readEthtoolStats), util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
+		util.NewChannelHandler(ethtoolTickHandler(mgr, m.log, readEthtoolStats), util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPRulesAndRoutes(ctx) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPTables() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleInterfaces() }, util.TimeTickWithJitterContext(ctx, interfaceMonitorPeriod)),
@@ -632,10 +632,14 @@ type ethtoolMonitor struct {
 	// spike cannot hold back a reset.
 	enaResetNotified map[string]*renotify.Tracker[struct{}]
 	// interfaceDriver returns the kernel driver bound to an interface, or ""
-	// when it has none.
-	interfaceDriver func(interfaceName string) string
-	manager         monitor.Manager
-	now             func() time.Time
+	// and the read error when it has none.
+	interfaceDriver func(interfaceName string) (string, error)
+	// driverLookupLogged records the interfaces whose skipped ENA reset check
+	// has been logged, so each is logged only once.
+	driverLookupLogged map[string]bool
+	log                logr.Logger
+	manager            monitor.Manager
+	now                func() time.Time
 }
 
 type statTracker struct {
@@ -668,25 +672,50 @@ func makeCompoundStatKey(interfaceName, statName string) compoundStatKey {
 
 func makeEthtoolMonitor(manager monitor.Manager) *ethtoolMonitor {
 	return &ethtoolMonitor{
-		manager:           manager,
-		statExceededCache: make(map[compoundStatKey]*statTracker),
-		notified:          make(map[string]*renotify.Tracker[struct{}]),
-		enaResetReported:  make(map[compoundStatKey]int),
-		enaResetNotified:  make(map[string]*renotify.Tracker[struct{}]),
-		interfaceDriver:   sysfsInterfaceDriver,
-		now:               time.Now,
+		manager:            manager,
+		statExceededCache:  make(map[compoundStatKey]*statTracker),
+		notified:           make(map[string]*renotify.Tracker[struct{}]),
+		enaResetReported:   make(map[compoundStatKey]int),
+		enaResetNotified:   make(map[string]*renotify.Tracker[struct{}]),
+		interfaceDriver:    sysfsInterfaceDriver,
+		driverLookupLogged: make(map[string]bool),
+		log:                logr.Discard(),
+		now:                time.Now,
 	}
 }
 
 // sysfsInterfaceDriver returns the kernel driver bound to the device behind
-// interfaceName, or "" for interfaces without a device, such as lo or veths.
+// interfaceName. It returns "" and the read error when there is none: the
+// error satisfies os.IsNotExist for interfaces without a device, such as lo or
+// veths.
 // https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-net
-func sysfsInterfaceDriver(interfaceName string) string {
+func sysfsInterfaceDriver(interfaceName string) (string, error) {
 	driver, err := os.Readlink(config.ToHostPath(filepath.Join("/sys/class/net", interfaceName, "device", "driver")))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return filepath.Base(driver)
+	return filepath.Base(driver), nil
+}
+
+// logSkippedENAInterface logs, once per interface, an ENA reset check that was
+// skipped for a reason other than the interface having no device. Interfaces
+// such as lo and veths have no device link and no ENA stats, so they are not
+// logged; a read error other than a missing link, or an interface that reports
+// ENA-only stats without an ena driver, points at a problem reading sysfs.
+func (m *ethtoolMonitor) logSkippedENAInterface(interfaceName, driver string, err error, stats map[string]int) {
+	if m.driverLookupLogged[interfaceName] {
+		return
+	}
+	_, hasENAStats := stats[BandwidthInExceeded]
+	switch {
+	case err != nil && !os.IsNotExist(err):
+		m.log.Info("skipping the ENA reset check, failed to read the interface driver", "interface", interfaceName, "error", err)
+	case hasENAStats:
+		m.log.Info("skipping the ENA reset check, the interface reports ENA stats but is not bound to the ena driver", "interface", interfaceName, "driver", driver, "error", err)
+	default:
+		return
+	}
+	m.driverLookupLogged[interfaceName] = true
 }
 
 // ethtoolStatsReader returns ethtool stats keyed by interface name. A non-nil
@@ -697,8 +726,9 @@ type ethtoolStatsReader func() (map[string]map[string]int, error)
 // on each tick. The monitor is created once so its stat cache and rate
 // limiters persist across ticks; otherwise every reading looks like the first
 // and allowance-exceeded spikes are never detected.
-func ethtoolTickHandler(mgr monitor.Manager, readStats ethtoolStatsReader) func(time.Time) error {
+func ethtoolTickHandler(mgr monitor.Manager, log logr.Logger, readStats ethtoolStatsReader) func(time.Time) error {
 	m := makeEthtoolMonitor(mgr)
+	m.log = log
 	return func(time.Time) error { return m.handleEthtool(readStats) }
 }
 
@@ -810,7 +840,8 @@ func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int
 // rather than dropped. A counter that goes down, as when the driver reloads,
 // is recorded as the new starting point.
 func (m *ethtoolMonitor) checkENAResets(interfaceName string, stats map[string]int) error {
-	if m.interfaceDriver(interfaceName) != enaDriverName {
+	if driver, err := m.interfaceDriver(interfaceName); driver != enaDriverName {
+		m.logSkippedENAInterface(interfaceName, driver, err, stats)
 		return nil
 	}
 	type increase struct {
