@@ -13,4 +13,4 @@ telemetry:
         requireMetric: awscni_build_info
       metrics:
         - { name: awscni_assigned_ip_addresses, type: gauge, unit: "1" }
-        - { name: eks_problem }
+        - { name: eks_insight }
