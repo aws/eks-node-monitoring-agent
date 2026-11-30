@@ -169,7 +169,7 @@ func TestEFAPCIeLinks(t *testing.T) {
 
 	t.Run("NoPCIDevices", func(t *testing.T) {
 		SetupRoot(t)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		assert.NoError(t, err)
 		assert.Empty(t, links)
 	})
@@ -177,7 +177,7 @@ func TestEFAPCIeLinks(t *testing.T) {
 	t.Run("HealthyLink", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, gen5x16, gen5x16, gen5x16)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.Equal(t, "0000:31:00.0", links[0].Address)
@@ -187,7 +187,7 @@ func TestEFAPCIeLinks(t *testing.T) {
 	t.Run("DegradedWidth", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, gen5x8, gen5x16, gen5x16)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.True(t, links[0].Degraded())
@@ -198,7 +198,7 @@ func TestEFAPCIeLinks(t *testing.T) {
 	t.Run("DegradedSpeed", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, gen4x16, gen5x16, gen5x16)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.True(t, links[0].Degraded())
@@ -208,7 +208,7 @@ func TestEFAPCIeLinks(t *testing.T) {
 		SetupRoot(t)
 		// a Gen5 device in a Gen4 slot trains to Gen4, which is all it can get.
 		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, gen4x16, gen5x16, gen4x16)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.False(t, links[0].Degraded())
@@ -217,8 +217,8 @@ func TestEFAPCIeLinks(t *testing.T) {
 
 	t.Run("OlderKernelSpeedFormat", func(t *testing.T) {
 		SetupRoot(t)
-		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, [2]string{"8 GT/s", "16"}, [2]string{"8 GT/s", "16"}, [2]string{})
-		links, err := EFAPCIeLinks()
+		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, [2]string{"8 GT/s", "16"}, [2]string{"8 GT/s", "16"}, [2]string{"8 GT/s", "16"})
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.Equal(t, PCIeLink{SpeedGTs: 8, Width: 16}, links[0].Current)
@@ -230,15 +230,31 @@ func TestEFAPCIeLinks(t *testing.T) {
 		setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, [2]string{"Unknown", "16"}, gen5x16, gen5x16)
 		setupPCIeDevice(t, "0000:32:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, [2]string{"32.0 GT/s PCIe", "0"}, gen5x16, gen5x16)
 		setupPCIeDevice(t, "0000:33:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, [2]string{}, gen5x16, gen5x16)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		assert.Empty(t, links, "devices without a known link state should be skipped")
 	})
 
+	// the port above does not report its maximum, so it may be slower than the
+	// device; comparing with the device's own maximum could report a healthy
+	// x8 slot as a degraded link.
+	for name, portMax := range map[string][2]string{
+		"SkipsDeviceWhenPortLimitMissing": {},
+		"SkipsDeviceWhenPortLimitUnknown": {"Unknown", "255"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			SetupRoot(t)
+			setupPCIeDevice(t, "0000:31:00.0", EFA_VENDOR_ID, EFA_DEVICE_ID, gen5x8, gen5x16, portMax)
+			links, err := EFAPCIeLinks(context.TODO())
+			require.NoError(t, err)
+			assert.Empty(t, links, "a device whose port limit is unknown should be skipped")
+		})
+	}
+
 	t.Run("SkipsNonEFADevices", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeDevice(t, "0000:05:00.0", EFA_VENDOR_ID, "0xec20", gen5x8, gen5x16, gen5x16) // ENA
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		assert.Empty(t, links)
 	})
@@ -312,7 +328,7 @@ func TestEFAPCIeLinksRealTopologies(t *testing.T) {
 	t.Run("MetalHealthy", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeTree(t, m5znMetal(gen3x16, gen3x16)...)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1, "only the EFA device should be returned, not the switch ports or ENA")
 		assert.Equal(t, "0000:7d:00.0", links[0].Address)
@@ -323,7 +339,7 @@ func TestEFAPCIeLinksRealTopologies(t *testing.T) {
 	t.Run("MetalLostLanes", func(t *testing.T) {
 		SetupRoot(t)
 		setupPCIeTree(t, m5znMetal(gen3x8, gen3x16)...)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.True(t, links[0].Degraded())
@@ -337,7 +353,7 @@ func TestEFAPCIeLinksRealTopologies(t *testing.T) {
 		// 8 lanes. That is a separate link: the device's own link to its x16
 		// switch port should still train to x16, so x8 is degraded.
 		setupPCIeTree(t, m5znMetal(gen3x8, gen3x8)...)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1)
 		assert.Equal(t, PCIeLink{SpeedGTs: 8, Width: 16}, links[0].Capable)
@@ -354,7 +370,7 @@ func TestEFAPCIeLinksRealTopologies(t *testing.T) {
 			pcieNode{path: "pci0000:28/0000:28:00.0", vendor: amazonVendor, device: "0xefa3", current: gen5x16, maximum: gen5x16},
 			pcieNode{path: "pci0000:29/0000:29:00.0", vendor: nvidiaVendor, device: "0x2941", current: gen5x16, maximum: [2]string{"64.0 GT/s PCIe", "16"}},
 		)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		require.Len(t, links, 1, "the GPU and ENA devices should not be returned")
 		assert.Equal(t, "0000:28:00.0", links[0].Address)
@@ -369,7 +385,7 @@ func TestEFAPCIeLinksRealTopologies(t *testing.T) {
 			pcieNode{path: "pci0000:00/0000:00:05.0", vendor: amazonVendor, device: enaDevice, current: unknown, maximum: unknownMax},
 			pcieNode{path: "pci0000:00/0000:00:1f.0", vendor: amazonVendor, device: "0xefa1", current: unknown, maximum: unknownMax},
 		)
-		links, err := EFAPCIeLinks()
+		links, err := EFAPCIeLinks(context.TODO())
 		require.NoError(t, err)
 		assert.Empty(t, links, "devices that do not report their link should be skipped")
 	})

@@ -1252,7 +1252,7 @@ func (m *NetworkingMonitor) handleEFADeviceCounts(ctx context.Context, now time.
 
 // handleEFAPCIeLinks reads the EFA PCIe links for EFAPCIeLinkDegraded.
 func (m *NetworkingMonitor) handleEFAPCIeLinks(ctx context.Context, now time.Time) error {
-	links, err := efa.EFAPCIeLinks()
+	links, err := efa.EFAPCIeLinks(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to read EFA PCIe links: %w", err)
 	}
@@ -1262,6 +1262,9 @@ func (m *NetworkingMonitor) handleEFAPCIeLinks(ctx context.Context, now time.Tim
 // efaPCIeLinkDegradedThreshold is how many consecutive checks must find an EFA
 // device's PCIe link degraded before EFAPCIeLinkDegraded is reported. A link
 // can retrain while the device is reset, so a single reading is not reported.
+// This does not cover a device that lowers its link while idle, which some
+// PCIe devices such as GPUs do; EFA devices on idle m5zn.metal and p6e-gb200
+// nodes reported their full link, so this is not expected for EFA.
 const efaPCIeLinkDegradedThreshold = 3
 
 // checkEFAPCIeLinks reports EFAPCIeLinkDegraded when the PCIe link of an EFA

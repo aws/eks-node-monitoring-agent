@@ -320,7 +320,7 @@ func (l EFAPCIeLink) Degraded() bool {
 
 // EFAPCIeLinks returns the PCIe link state of each EFA PCI device. Devices
 // whose link state is not reported, or is reported as unknown, are skipped.
-func EFAPCIeLinks() ([]EFAPCIeLink, error) {
+func EFAPCIeLinks(ctx context.Context) ([]EFAPCIeLink, error) {
 	entries, err := os.ReadDir(config.ToHostPath(pciDevicesSysfsPath))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -335,37 +335,63 @@ func EFAPCIeLinks() ([]EFAPCIeLink, error) {
 		if err != nil || vendorId != EFA_VENDOR_ID || !strings.HasPrefix(deviceId, EFA_DEVICE_ID_PREFIX) {
 			continue
 		}
-		if link, ok := readEFAPCIeLink(deviceDir); ok {
-			link.Address = entry.Name()
-			links = append(links, link)
+		link, err := readEFAPCIeLink(deviceDir)
+		if err != nil {
+			log.FromContext(ctx).V(4).Info("skipping EFA PCIe link check for device", "device", entry.Name(), "reason", err.Error())
+			continue
 		}
+		link.Address = entry.Name()
+		links = append(links, link)
 	}
 	return links, nil
 }
 
 // readEFAPCIeLink reads the current and capable link of the device in
-// deviceDir. It returns false when the device does not report its link.
-func readEFAPCIeLink(deviceDir string) (EFAPCIeLink, bool) {
+// deviceDir. It returns an error, and the device is skipped, when the device
+// does not report its link or the limit of the port it is connected to cannot
+// be determined.
+func readEFAPCIeLink(deviceDir string) (EFAPCIeLink, error) {
 	current, ok := readPCIeLink(deviceDir, "current_link_speed", "current_link_width")
 	if !ok {
-		return EFAPCIeLink{}, false
+		return EFAPCIeLink{}, fmt.Errorf("current link not reported")
 	}
 	capable, ok := readPCIeLink(deviceDir, "max_link_speed", "max_link_width")
 	if !ok {
-		return EFAPCIeLink{}, false
+		return EFAPCIeLink{}, fmt.Errorf("maximum link not reported")
 	}
 	// A link is trained between the device and the port it is connected to,
 	// so it can only be as fast as the slower of the two. /sys/bus/pci/devices
 	// entries link into the device tree, where each device sits in the
 	// directory of that port. Ports further up are on separate links, which
 	// limit bandwidth but not how this link trains, so they are not used.
-	if devicePath, err := filepath.EvalSymlinks(deviceDir); err == nil {
-		if port, ok := readPCIeLink(filepath.Dir(devicePath), "max_link_speed", "max_link_width"); ok {
-			capable.SpeedGTs = min(capable.SpeedGTs, port.SpeedGTs)
-			capable.Width = min(capable.Width, port.Width)
-		}
+	devicePath, err := filepath.EvalSymlinks(deviceDir)
+	if err != nil {
+		// without the parent, a slower port would read as a degraded link.
+		return EFAPCIeLink{}, fmt.Errorf("failed to resolve the device path: %w", err)
 	}
-	return EFAPCIeLink{Current: current, Capable: capable}, true
+	parentDir := filepath.Dir(devicePath)
+	if isPCIRootBus(filepath.Base(parentDir)) {
+		// the device sits directly on a root bus, as on P6, so its own maximum
+		// is the limit.
+		return EFAPCIeLink{Current: current, Capable: capable}, nil
+	}
+	port, ok := readPCIeLink(parentDir, "max_link_speed", "max_link_width")
+	if !ok {
+		// the port may be slower than the device, which would otherwise read
+		// as a degraded link.
+		return EFAPCIeLink{}, fmt.Errorf("maximum link of the port %s not reported", filepath.Base(parentDir))
+	}
+	capable.SpeedGTs = min(capable.SpeedGTs, port.SpeedGTs)
+	capable.Width = min(capable.Width, port.Width)
+	return EFAPCIeLink{Current: current, Capable: capable}, nil
+}
+
+// isPCIRootBus reports whether a sysfs device tree directory name is a PCI
+// root bus, such as "pci0000:28", rather than a device or port, such as
+// "0000:7c:00.0".
+// https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices
+func isPCIRootBus(name string) bool {
+	return strings.HasPrefix(name, "pci")
 }
 
 // readPCIeLink reads a link speed and width from sysfs. Speeds look like

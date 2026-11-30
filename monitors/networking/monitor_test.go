@@ -1402,8 +1402,10 @@ func TestHandleEFADevices(t *testing.T) {
 		// infiniband is unreadable, so the device counts fail, but the PCIe
 		// link check does not depend on them and still reports.
 		setupHostRoot(t, "/sys/class/infiniband")
-		deviceDir := filepath.Join(config.HostRoot(), "/sys/bus/pci/devices/0000:7d:00.0")
+		// the device sits on a root bus, and /sys/bus/pci/devices links to it.
+		deviceDir := filepath.Join(config.HostRoot(), "/sys/devices/pci0000:7d/0000:7d:00.0")
 		require.NoError(t, os.MkdirAll(deviceDir, 0755))
+		require.NoError(t, os.Symlink("../../../devices/pci0000:7d/0000:7d:00.0", filepath.Join(config.HostRoot(), "/sys/bus/pci/devices/0000:7d:00.0")))
 		for name, value := range map[string]string{
 			"vendor":             efa.EFA_VENDOR_ID,
 			"device":             "0xefa0",
