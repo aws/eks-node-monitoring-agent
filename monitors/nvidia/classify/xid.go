@@ -77,8 +77,26 @@ package classify
 //   - 155: NVLink SW defined error (RESET_GPU).
 //   - 156: Resource retirement event (RESET_GPU).
 //   - 158: GPU fatal timeout (RESET_GPU).
+//   - 160: Channel retirement event (RESET_GPU). Applies to Blackwell and Rubin.
+//   - 161: Channel retirement failure (RETURN_TO_PROVIDER). Applies to Blackwell and Rubin.
+//   - 167: PCIe fatal timeout (RESET_GPU).
+//   - 169: SEC2 halt error (RESET_GPU).
+//   - 171: Uncorrectable DRAM error (WORKFLOW_XID_171, a double-bit error workflow like 48).
+//   - 172: Uncorrectable SRAM error (WORKFLOW_XID_172, a double-bit error workflow like 48).
+//   - 173: C2C fatal link failure (CONTACT_SUPPORT). Applies to GB200/GB300 and Vera Rubin;
+//     replaces the deprecated corrected-error XID 121 for fatal C2C failures.
+//   - 175: Memory subsystem error (RESET_GPU).
+//   - 179: GPU containment error over C2C (RESET_GPU). Applies to GB200/GB300 and Vera Rubin.
+//   - 180: RIST error (RESET_GPU). Applies to Rubin.
+//   - 181: C2C training failure (RESET_GPU). Applies to GB200/GB300 and Vera Rubin.
+//   - 182: PCIe FLR failure (CONTACT_SUPPORT). Applies to Rubin.
+//   - 184: Bad TSG runlist error (RESET_GPU); new contexts are blocked until a reset.
+//
+// Not listed: 144-150 (NVLink5 errors, WORKFLOW_NVLINK5_ERR) need their IntrInfo/ErrStatus
+// decoded before an action is known; 177 (bank remapping, RESET_GPU_DEFERRED, Rubin) is the
+// Rubin analog of 63 and is left out until EC2 states the same replacement policy for it.
 //
 // For investigatory steps when errors persist after the immediate action, see:
 // https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html
 // https://docs.nvidia.com/deploy/gpu-debug-guidelines/index.html
-var WellKnownXidCodes = []uint{46, 48, 54, 62, 63, 64, 74, 79, 95, 109, 110, 119, 120, 136, 140, 142, 143, 151, 155, 156, 158}
+var WellKnownXidCodes = []uint{46, 48, 54, 62, 63, 64, 74, 79, 95, 109, 110, 119, 120, 136, 140, 142, 143, 151, 155, 156, 158, 160, 161, 167, 169, 171, 172, 173, 175, 179, 180, 181, 182, 184}
