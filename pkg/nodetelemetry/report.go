@@ -26,11 +26,11 @@ const (
 
 // Reserved metrics and their attributes.
 const (
-	MetricEksProblem       = "eks_problem"
+	MetricEksInsight       = "eks_insight"
 	MetricEksNotReporting  = "eks_not_reporting"
-	ProblemAttrType        = "problem.type"
-	ProblemAttrReason      = "problem.reason"
-	ProblemAttrResource    = "resource."
+	InsightAttrType        = "insight.type"
+	InsightAttrReason      = "insight.reason"
+	InsightAttrResource    = "resource."
 	NotReportingAttrReason = "reason"
 )
 
@@ -83,20 +83,20 @@ type Metric struct {
 	Sums   []SumPoint
 }
 
-// Problem is an active problem, sent as an eks_problem point.
-type Problem struct {
+// Insight is an active insight, sent as an eks_insight point.
+type Insight struct {
 	Type   string
 	Reason string
-	// Resources identify what the problem is about, sent as "resource."
+	// Resources identify what the insight is about, sent as "resource."
 	// attributes, e.g. {"instanceId": "i-0123"}.
 	Resources map[string]string
 }
 
-// Scope is one component's metrics and problems.
+// Scope is one component's metrics and insights.
 type Scope struct {
 	Name     string
 	Metrics  []Metric
-	Problems []Problem
+	Insights []Insight
 	// NotReporting is the reason the component couldn't be collected. If set,
 	// the scope only carries eks_not_reporting.
 	NotReporting string
@@ -151,7 +151,7 @@ func NewReport(resource Resource, start, end time.Time) *Report {
 // AddScope adds the scope to the report, or nothing if it's empty. Points with
 // invalid attribute values, or beyond MaxPointsPerMetric, are dropped.
 func (report *Report) AddScope(scope Scope) {
-	if len(scope.Metrics) == 0 && len(scope.Problems) == 0 && scope.NotReporting == "" {
+	if len(scope.Metrics) == 0 && len(scope.Insights) == 0 && scope.NotReporting == "" {
 		return
 	}
 	scopeMetrics := report.resourceMetrics.ScopeMetrics().AppendEmpty()
@@ -176,8 +176,8 @@ func (report *Report) AddScope(scope Scope) {
 			report.addGauge(scopeMetrics, metric)
 		}
 	}
-	if len(scope.Problems) > 0 {
-		report.scopeMetrics(scopeMetrics, scope.Problems)
+	if len(scope.Insights) > 0 {
+		report.scopeMetrics(scopeMetrics, scope.Insights)
 	}
 }
 
@@ -216,12 +216,12 @@ func (report *Report) addSum(scopeMetrics pmetric.ScopeMetrics, metric Metric) {
 	}
 }
 
-func (report *Report) scopeMetrics(scopeMetrics pmetric.ScopeMetrics, problems []Problem) {
-	points := gauge(scopeMetrics, MetricEksProblem, unitDimensionless)
-	for _, problem := range problems {
-		attrs := Attrs{ProblemAttrType: problem.Type, ProblemAttrReason: problem.Reason}
-		for key, value := range problem.Resources {
-			attrs[ProblemAttrResource+key] = value
+func (report *Report) scopeMetrics(scopeMetrics pmetric.ScopeMetrics, insights []Insight) {
+	points := gauge(scopeMetrics, MetricEksInsight, unitDimensionless)
+	for _, insight := range insights {
+		attrs := Attrs{InsightAttrType: insight.Type, InsightAttrReason: insight.Reason}
+		for key, value := range insight.Resources {
+			attrs[InsightAttrResource+key] = value
 		}
 		if points.Len() == MaxPointsPerMetric || !validAttrs(attrs) {
 			// TODO: count dropped points.

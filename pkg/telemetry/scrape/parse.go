@@ -18,11 +18,11 @@ import (
 
 var errTooLarge = errors.New("scrape response too large")
 
-// Labels of a scraped eks_problem.
+// Labels of a scraped eks_insight.
 const (
-	problemLabelType           = "type"
-	problemLabelReason         = "reason"
-	problemLabelResourcePrefix = "resource_"
+	insightLabelType           = "type"
+	insightLabelReason         = "reason"
+	insightLabelResourcePrefix = "resource_"
 )
 
 // Series is one series of a scraped metric, with all of its labels.
@@ -35,8 +35,8 @@ type Series struct {
 type Parsed struct {
 	// Series are the allowlisted metrics' series, by metric name.
 	Series map[string][]Series
-	// Problems are the active eks_problem points, if eks_problem is allowlisted.
-	Problems []nodetelemetry.Problem
+	// Insights are the active eks_insight points, if eks_insight is allowlisted.
+	Insights []nodetelemetry.Insight
 	// SawIdentity is whether the identity metric was in the response.
 	SawIdentity bool
 }
@@ -74,8 +74,8 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 		spec, ok := allow[name]
 		switch {
 		case !ok:
-		case name == nodetelemetry.MetricEksProblem:
-			res.Problems = append(res.Problems, problems(&metricFamily)...)
+		case name == nodetelemetry.MetricEksInsight:
+			res.Insights = append(res.Insights, insights(&metricFamily)...)
 		case name == nodetelemetry.MetricEksNotReporting:
 			// NMA reports a component's not-reporting status itself: reports of this
 			// from target agents are deliberately not handled.
@@ -99,25 +99,25 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 	}
 }
 
-func problems(metricFamily *dto.MetricFamily) []nodetelemetry.Problem {
-	var out []nodetelemetry.Problem
+func insights(metricFamily *dto.MetricFamily) []nodetelemetry.Insight {
+	var out []nodetelemetry.Insight
 	for _, metric := range metricFamily.Metric {
 		if metricValue, ok := value(metricFamily, metric); !ok || metricValue != 1 {
 			continue
 		}
-		problem := nodetelemetry.Problem{Resources: map[string]string{}}
+		insight := nodetelemetry.Insight{Resources: map[string]string{}}
 		for labelName, labelValue := range labels(metric) {
 			switch {
-			case labelName == problemLabelType:
-				problem.Type = labelValue
-			case labelName == problemLabelReason:
-				problem.Reason = labelValue
-			case strings.HasPrefix(labelName, problemLabelResourcePrefix):
-				problem.Resources[camelCase(strings.TrimPrefix(labelName, problemLabelResourcePrefix))] = labelValue
+			case labelName == insightLabelType:
+				insight.Type = labelValue
+			case labelName == insightLabelReason:
+				insight.Reason = labelValue
+			case strings.HasPrefix(labelName, insightLabelResourcePrefix):
+				insight.Resources[camelCase(strings.TrimPrefix(labelName, insightLabelResourcePrefix))] = labelValue
 			}
 		}
-		if problem.Type != "" && problem.Reason != "" {
-			out = append(out, problem)
+		if insight.Type != "" && insight.Reason != "" {
+			out = append(out, insight)
 		}
 	}
 	return out

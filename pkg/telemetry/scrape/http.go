@@ -108,7 +108,7 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 	}
 	collector.failures, collector.seen, collector.lastFailure = 0, true, failure{}
 
-	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope, Problems: parsed.Problems}}
+	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope, Insights: parsed.Insights}}
 	counters := map[string][]Series{}
 	for name, series := range parsed.Series {
 		spec := collector.allow[name]

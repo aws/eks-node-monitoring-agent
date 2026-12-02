@@ -19,7 +19,7 @@ const textCT = "text/plain; version=0.0.4"
 
 var testAllow = map[string]config.MetricSpec{
 	"foo_total":                    {Name: "foo_total", Type: config.MetricTypeCounter, MaxSeries: 2},
-	nodetelemetry.MetricEksProblem: {Name: nodetelemetry.MetricEksProblem},
+	nodetelemetry.MetricEksInsight: {Name: nodetelemetry.MetricEksInsight},
 }
 
 func TestParse_Text(t *testing.T) {
@@ -31,16 +31,16 @@ foo_total{api="B"} 20
 not_allowlisted 1
 # TYPE build_info gauge
 build_info{version="1"} 1
-# TYPE eks_problem gauge
-eks_problem{type="PodIPAllocationFailed",reason="InsufficientCidrBlocks",resource_subnet_id="subnet-0abc"} 1
-eks_problem{type="Cleared",reason="Cleared"} 0
+# TYPE eks_insight gauge
+eks_insight{type="PodIPAllocationFailed",reason="InsufficientCidrBlocks",resource_subnet_id="subnet-0abc"} 1
+eks_insight{type="Cleared",reason="Cleared"} 0
 `
 	res, err := Parse(textCT, strings.NewReader(body), testAllow, 1<<20, "build_info")
 	require.NoError(t, err)
 	assert.Equal(t, []Series{{Labels: map[string]string{"api": "A"}, Value: 10}, {Labels: map[string]string{"api": "B"}, Value: 20}}, res.Series["foo_total"])
 	assert.NotContains(t, res.Series, "not_allowlisted")
 	assert.True(t, res.SawIdentity)
-	assert.Equal(t, []nodetelemetry.Problem{{Type: "PodIPAllocationFailed", Reason: "InsufficientCidrBlocks", Resources: map[string]string{"subnetId": "subnet-0abc"}}}, res.Problems, "only active problems")
+	assert.Equal(t, []nodetelemetry.Insight{{Type: "PodIPAllocationFailed", Reason: "InsufficientCidrBlocks", Resources: map[string]string{"subnetId": "subnet-0abc"}}}, res.Insights, "only active insights")
 }
 
 func TestParse_Protobuf(t *testing.T) {

@@ -113,7 +113,7 @@ nodeAgent:
   # -- Per-monitor configuration keyed by plugin name. See the main README for details.
   monitors: {}
   telemetry:
-    # -- EXPERIMENTAL: Send node telemetry (agent metrics and problems) to the telemetry API. Requires the default fullnameOverride, eks-node-monitoring-agent.
+    # -- EXPERIMENTAL: Send node telemetry (agent metrics and insights) to the telemetry API. Requires the default fullnameOverride, eks-node-monitoring-agent.
     enabled: false
     report:
       # -- How often the agent sends a telemetry report.
@@ -135,7 +135,7 @@ nodeAgent:
           requireMetric: awscni_build_info
         metrics:
           - { name: awscni_assigned_ip_addresses, type: gauge, unit: "1" }
-          - { name: eks_problem }
+          - { name: eks_insight }
   # -- Pod annotations applied to the eks-node-monitoring-agent
   podAnnotations: {}
 

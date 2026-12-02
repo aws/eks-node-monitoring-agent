@@ -138,7 +138,7 @@ The following table lists the configurable parameters for this chart and their d
 | nodeAgent.resizePolicy | list | `[]` | Container resize policy for in-place pod vertical scaling (requires Kubernetes 1.33+) |
 | nodeAgent.resources | object | `{"limits":{"cpu":"250m","memory":"200Mi"},"requests":{"cpu":"10m","memory":"30Mi"}}` | Container resources for the eks-node-monitoring-agent |
 | nodeAgent.securityContext | object | `{"capabilities":{"add":["NET_ADMIN"]},"privileged":true}` | Container Security context for the eks-node-monitoring-agent |
-| nodeAgent.telemetry.enabled | bool | `false` | EXPERIMENTAL: Send node telemetry (agent metrics and problems) to the telemetry API. Requires the default fullnameOverride, eks-node-monitoring-agent. |
+| nodeAgent.telemetry.enabled | bool | `false` | EXPERIMENTAL: Send node telemetry (agent metrics and insights) to the telemetry API. Requires the default fullnameOverride, eks-node-monitoring-agent. |
 | nodeAgent.telemetry.notReporting.afterFailedIntervals | int | `2` | How many failed scrapes in a row it takes for a target to be reported as not reporting. |
 | nodeAgent.telemetry.report.interval | string | `"5m"` | How often the agent sends a telemetry report. |
 | nodeAgent.telemetry.targetDefaults.expected | string | `"onceSeen"` | Defaults to apply across all configured targets where the corresponding field is omitted. onceSeen: a target is not included in the report until it has been observed at least once. |

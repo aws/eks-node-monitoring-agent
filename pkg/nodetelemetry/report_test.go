@@ -103,9 +103,9 @@ func TestReport_DropsInvalidAndExtraPoints(t *testing.T) {
 	assert.Equal(t, nodetelemetry.MaxPointsPerMetric, metricNamed(t, marshal(t, r), "s", "g").Gauge().DataPoints().Len())
 }
 
-func TestReport_ProblemsAndNotReporting(t *testing.T) {
+func TestReport_InsightsAndNotReporting(t *testing.T) {
 	r := nodetelemetry.NewReport(nodetelemetry.NewResource(sampleNode), time.Unix(0, 0), time.Unix(300, 0))
-	r.AddScope(nodetelemetry.Scope{Name: "ipamd", Problems: []nodetelemetry.Problem{
+	r.AddScope(nodetelemetry.Scope{Name: "ipamd", Insights: []nodetelemetry.Insight{
 		{Type: "PodIPAllocationFailed", Reason: "InsufficientCidrBlocks", Resources: map[string]string{"subnetId": "subnet-0abc"}},
 		{Type: "IAMPermissionMissing", Reason: "UnauthorizedOperation"},
 		{Type: "Bad", Reason: "free text"},
@@ -117,12 +117,12 @@ func TestReport_ProblemsAndNotReporting(t *testing.T) {
 	})
 	md := marshal(t, r)
 
-	problems := metricNamed(t, md, "ipamd", nodetelemetry.MetricEksProblem).Gauge().DataPoints()
-	require.Equal(t, 2, problems.Len(), "invalid values are dropped")
+	insights := metricNamed(t, md, "ipamd", nodetelemetry.MetricEksInsight).Gauge().DataPoints()
+	require.Equal(t, 2, insights.Len(), "invalid values are dropped")
 	assert.Equal(t, map[string]any{
-		"problem.type": "PodIPAllocationFailed", "problem.reason": "InsufficientCidrBlocks", "resource.subnetId": "subnet-0abc",
-	}, problems.At(0).Attributes().AsRaw())
-	assert.Equal(t, int64(1), problems.At(0).IntValue())
+		"insight.type": "PodIPAllocationFailed", "insight.reason": "InsufficientCidrBlocks", "resource.subnetId": "subnet-0abc",
+	}, insights.At(0).Attributes().AsRaw())
+	assert.Equal(t, int64(1), insights.At(0).IntValue())
 
 	nr := metricNamed(t, md, "kube-proxy", nodetelemetry.MetricEksNotReporting).Gauge().DataPoints()
 	require.Equal(t, 1, nr.Len())
