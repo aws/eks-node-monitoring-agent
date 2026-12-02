@@ -64,18 +64,21 @@ func ConsoleLogging(awsCfg aws.Config) types.Feature {
 
 			t.Log("checking that all sections are visible in the ec2 console output...")
 			var sectionChecklist = map[string]bool{
-				"cpu":        false,
-				"memory":     false,
-				"pressure":   false,
-				"vmstat":     false,
-				"disk":       false,
-				"interfaces": false,
-				"apiserver":  false,
-				"dmesg":      false,
-				"systemd":    false,
-				"kubelet":    false,
-				"containerd": false,
-				"ipamd":      false,
+				"system":        false,
+				"cpu":           false,
+				"memory":        false,
+				"pressure":      false,
+				"vmstat":        false,
+				"disk":          false,
+				"interfaces":    false,
+				"apiserver":     false,
+				"dmesg":         false,
+				"systemd":       false,
+				"healthchecker": false,
+				"agents":        false,
+				"kubelet":       false,
+				"containerd":    false,
+				"ipamd":         false,
 			}
 			const nmaLogSectionHeader = "NMA::LOG"
 			for _, consoleLine := range strings.Split(consoleOutput, "\n") {
