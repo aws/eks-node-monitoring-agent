@@ -163,6 +163,22 @@ func (m *NetworkingMonitor) SetExcludedInterfaceNameRegexps(exprs []string) erro
 	return nil
 }
 
+// autoModeMonitoredInterfaceNameRegexps are the only interfaces checked on Auto Mode nodes.
+var autoModeMonitoredInterfaceNameRegexps = []*regexp.Regexp{
+	regexp.MustCompile(`^lo$`),
+	regexp.MustCompile(`^eth[0-9]+$`),
+	regexp.MustCompile(`^eni[0-9a-f]+$`),
+}
+
+func isAutoModeMonitoredInterface(name string) bool {
+	for _, re := range autoModeMonitoredInterfaceNameRegexps {
+		if re.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // isInterfaceExcluded reports whether the given interface name matches any of
 // the configured exclusion regexps.
 func (m *NetworkingMonitor) isInterfaceExcluded(name string) bool {
@@ -519,6 +535,11 @@ func (m *NetworkingMonitor) checkInterfaces(interfaces []net.Interface) error {
 		// InterfaceNotUp / InterfaceNotRunning checks for these.
 		if m.isInterfaceExcluded(intf.Name) {
 			m.log.V(1).Info("skipping interface checks due to excludedInterfaceNameRegexps configuration", "interface", intf.Name)
+			continue
+		}
+
+		if slices.Contains(m.runtimeContext.Tags(), config.EKSAuto) && !isAutoModeMonitoredInterface(intf.Name) {
+			m.log.V(1).Info("skipping interface checks for interface not managed by EKS Auto Mode", "interface", intf.Name)
 			continue
 		}
 
