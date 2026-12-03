@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,10 +27,15 @@ type fakeEventRecorder struct {
 }
 
 func (r *fakeEventRecorder) Event(object runtime.Object, eventtype, reason, message string) {
+	var involvedObject corev1.ObjectReference
+	if ref, ok := object.(*corev1.ObjectReference); ok {
+		involvedObject = *ref
+	}
 	r.events.Items = append(r.events.Items, corev1.Event{
-		Type:    eventtype,
-		Reason:  reason,
-		Message: message,
+		InvolvedObject: involvedObject,
+		Type:           eventtype,
+		Reason:         reason,
+		Message:        message,
 	})
 }
 
@@ -538,4 +544,175 @@ func TestNodeExporter_ReasonFollowsMostRecentReport(t *testing.T) {
 	// while messages keep their arrival order.
 	fatal("ErrorA", "MessageA2")
 	expectCondition("ErrorA", "MessageA2; MessageB")
+}
+
+func TestNodeExporter_EventsReferenceNodeUID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		node *corev1.Node
+		want types.UID
+	}{
+		{"name only", &corev1.Node{ObjectMeta: v1.ObjectMeta{Name: "test-node"}}, "test-node"},
+		{"with uid", &corev1.Node{ObjectMeta: v1.ObjectMeta{Name: "test-node", UID: "a8eff46f"}}, "a8eff46f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var recorder fakeEventRecorder
+			exporter := manager.NewNodeExporter(tc.node, fake.NewFakeClient(), &recorder, map[corev1.NodeConditionType]manager.NodeConditionConfig{})
+			if err := exporter.Warning(context.TODO(), monitor.Condition{Reason: "Test"}, corev1.NodeReady); err != nil {
+				t.Fatal(err)
+			}
+			if len(recorder.events.Items) != 1 {
+				t.Fatalf("got %d events, want 1", len(recorder.events.Items))
+			}
+			if got := recorder.events.Items[0].InvolvedObject.UID; got != tc.want {
+				t.Errorf("UID = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+const captureConditionType = corev1.NodeConditionType("NetworkingReady")
+
+// newCaptureExporter builds a node exporter wired to a capture channel of the
+// given buffer, for exercising the healthy-to-failing capture trigger.
+func newCaptureExporter(t *testing.T, buffer int) (manager.Exporter, chan manager.CaptureRequest) {
+	t.Helper()
+	ctx := context.TODO()
+	fakeClient := fake.NewFakeClient()
+	initialNode := corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
+	if err := fakeClient.Create(ctx, &initialNode); err != nil {
+		t.Fatalf("failed to create initial node: %v", err)
+	}
+	exporter := manager.NewNodeExporter(
+		&initialNode,
+		fakeClient,
+		record.NewFakeRecorder(100),
+		map[corev1.NodeConditionType]manager.NodeConditionConfig{
+			captureConditionType: {ReadyReason: "NetworkingIsReady", ReadyMessage: "Monitoring is active"},
+		},
+	)
+	ch := make(chan manager.CaptureRequest, buffer)
+	exporter.SetCaptureChannel(ch)
+	return exporter, ch
+}
+
+func TestNodeExporter_CaptureRequestedOnFirstFatal(t *testing.T) {
+	ctx := context.TODO()
+	exporter, ch := newCaptureExporter(t, 1)
+
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "link down"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case req := <-ch:
+		if req.Condition != captureConditionType || req.Reason != "Down" || req.Message != "link down" {
+			t.Errorf("unexpected request: %+v", req)
+		}
+		if req.At.IsZero() {
+			t.Error("request At must be non-zero")
+		}
+	default:
+		t.Fatal("expected a capture request on the first Fatal")
+	}
+}
+
+func TestNodeExporter_NoSecondRequestForSameReasonWhileFalse(t *testing.T) {
+	ctx := context.TODO()
+	exporter, ch := newCaptureExporter(t, 4)
+
+	fatal := monitor.Condition{Reason: "Down", Message: "link down"}
+	if err := exporter.Fatal(ctx, fatal, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	<-ch // drain the first request
+	if err := exporter.Fatal(ctx, fatal, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case req := <-ch:
+		t.Errorf("did not expect a second request for the same reason while already False: %+v", req)
+	default:
+	}
+}
+
+func TestNodeExporter_NoRequestForNewReasonWhileAlreadyFalse(t *testing.T) {
+	ctx := context.TODO()
+	exporter, ch := newCaptureExporter(t, 4)
+
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "a"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	<-ch // drain the first request
+	// A different reason on a condition that is already False is a known
+	// limitation: the condition does not transition, so no request is sent.
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "AlsoDown", Message: "b"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case req := <-ch:
+		t.Errorf("did not expect a request for a new reason while already False: %+v", req)
+	default:
+	}
+}
+
+func TestNodeExporter_NewRequestAfterResolveThenFatal(t *testing.T) {
+	ctx := context.TODO()
+	exporter, ch := newCaptureExporter(t, 4)
+
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "a"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exporter.Resolve(ctx, monitor.Condition{Reason: "Down"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	// After recovery the condition is True again, so a new failure is a fresh
+	// transition and must request another capture.
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "a again"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+
+	count := 0
+	for {
+		select {
+		case <-ch:
+			count++
+			continue
+		default:
+		}
+		break
+	}
+	if count != 2 {
+		t.Errorf("expected 2 capture requests (initial + after resolve), got %d", count)
+	}
+}
+
+func TestNodeExporter_FatalDoesNotBlockOnFullChannel(t *testing.T) {
+	ctx := context.TODO()
+	// Buffer of 1: the first transition fills it, and a later transition must
+	// not block when the buffer is full.
+	exporter, ch := newCaptureExporter(t, 1)
+
+	if err := exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "a"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+	// Channel now full (not drained). Resolve then Fatal again to force a new
+	// transition whose send would block if it were not non-blocking.
+	if _, err := exporter.Resolve(ctx, monitor.Condition{Reason: "Down"}, captureConditionType); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- exporter.Fatal(ctx, monitor.Condition{Reason: "Down", Message: "b"}, captureConditionType)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Fatal blocked on a full capture channel")
+	}
+	_ = ch
 }

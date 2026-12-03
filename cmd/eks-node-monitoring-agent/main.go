@@ -32,6 +32,7 @@ import (
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/api/v1alpha1"
 	"github.com/aws/eks-node-monitoring-agent/internal/version"
+	"github.com/aws/eks-node-monitoring-agent/pkg/autocapture"
 	"github.com/aws/eks-node-monitoring-agent/pkg/conditions"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/controllers"
@@ -43,6 +44,7 @@ import (
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/kernel"
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/networking"
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/neuron"
+	_ "github.com/aws/eks-node-monitoring-agent/monitors/nitrosandbox"
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/nvidia"
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/storage"
 
@@ -123,10 +125,6 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	if enableConsoleDiagnostics {
-		startConsoleDiagnostics(ctx)
-	}
-
 	runtimeContext := config.GetRuntimeContext()
 	logger.V(2).Info("fetched runtime context", "value", runtimeContext)
 
@@ -184,6 +182,14 @@ func run() error {
 		}
 	}
 
+	if enableConsoleDiagnostics {
+		apiServerEndpoint := ""
+		if slices.Contains(runtimeContext.Tags(), config.EKSAuto) {
+			apiServerEndpoint = monitorCfg.Host
+		}
+		startConsoleDiagnostics(ctx, apiServerEndpoint)
+	}
+
 	monitoringEventRecorder := mgr.GetEventRecorderFor("eks-node-monitoring-agent")
 	monitoringKubeClient, err := client.New(monitorCfg, client.Options{})
 	if err != nil {
@@ -194,6 +200,18 @@ func run() error {
 	runtimePlugin := runtime.NewPlugin(nodeTemplate.DeepCopy(), monitoringKubeClient)
 	if err := registry.ValidateAndRegister(runtimePlugin); err != nil {
 		logger.Error(err, "failed to register runtime monitor plugin")
+		return err
+	}
+
+	// captureCh carries one request per healthy-to-failing condition
+	// transition from the node exporter to the auto log capture worker. It is
+	// buffered so the exporter's non-blocking send rarely drops a request;
+	// the worker drains it. The worker reads NodeDiagnostics through the
+	// manager's cached client.
+	captureCh := make(chan manager.CaptureRequest, 4)
+	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(), logger.WithName("auto-log-capture"))
+	if err := mgr.Add(crmanager.RunnableFunc(captureWorker.Start)); err != nil {
+		logger.Error(err, "failed to add auto log capture worker")
 		return err
 	}
 
@@ -351,6 +369,7 @@ func run() error {
 			monitoringEventRecorder,
 			conditionConfigs,
 		)
+		nodeExporter.SetCaptureChannel(captureCh)
 		go nodeExporter.Run(ctx)
 
 		// Initialize monitoring manager
@@ -370,6 +389,12 @@ func run() error {
 				conditionType = conditions.ContainerRuntimeReady
 			case "networking":
 				conditionType = conditions.NetworkingReady
+			case "nitro-sandbox":
+				// The sandbox runtime's faults are claims about whether this
+				// node can run pods, which is what ContainerRuntimeReady
+				// already covers. The monitor stays silent on nodes without the
+				// runtime, so no condition config of its own is needed.
+				conditionType = conditions.ContainerRuntimeReady
 			case "nvidia":
 				if runtimeContext.AcceleratedHardware() != config.AcceleratedHardwareNvidia {
 					logger.Info("skipping monitor registration: no nvidia hardware detected", "monitor", mon.Name())
@@ -486,7 +511,7 @@ func openDevConsole() (*os.File, error) {
 	return os.OpenFile("/dev/console", os.O_APPEND|os.O_WRONLY, 0o600)
 }
 
-func startConsoleDiagnostics(ctx context.Context) {
+func startConsoleDiagnostics(ctx context.Context, apiServerEndpoint string) {
 	logger := log.FromContext(ctx)
 
 	go func() {
@@ -496,7 +521,7 @@ func startConsoleDiagnostics(ctx context.Context) {
 			return
 		}
 		defer f.Close()
-		settings := diagnostic.Settings{LogInterval: 5 * time.Minute}
+		settings := diagnostic.Settings{LogInterval: 5 * time.Minute, ApiServerEndpoint: apiServerEndpoint}
 		logger.Info("initializing console diagnostic logger", "settings", settings)
 		if err := diagnostic.NewDiagnosticLogger(f, settings).Start(ctx); err != nil {
 			logger.Error(err, "failed to start diagnostic logger")
