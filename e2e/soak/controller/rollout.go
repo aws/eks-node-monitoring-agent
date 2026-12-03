@@ -56,3 +56,12 @@ func (d DaemonSetRollout) RolledOut(ctx context.Context, imageURI string) (bool,
 	}
 	return true, "", nil
 }
+
+// DesiredAgents is the DaemonSet's desired number of scheduled pods.
+func (d DaemonSetRollout) DesiredAgents(ctx context.Context) (int, error) {
+	ds, err := d.Client.AppsV1().DaemonSets(d.Namespace).Get(ctx, d.Name, metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	return int(ds.Status.DesiredNumberScheduled), nil
+}

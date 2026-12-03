@@ -1,6 +1,7 @@
 // Package workload renders and applies the Kubernetes objects that load the
-// NMA soak cluster: the steady background pods on the "soak" node pool and the
-// shared objects used by churn pods on the "churn" node pool.
+// NMA soak cluster: the steady background pods on the "soak" node pool, a
+// scaled-down copy on the "thp" node pool, and the shared objects used by
+// churn pods on the "churn" node pool.
 package workload
 
 import (
@@ -25,10 +26,16 @@ const (
 	DefaultNamespace = "nma-soak"
 
 	// PoolLabel is the node label that selects a soak node pool. The value is
-	// SoakPool or ChurnPool; churn nodes are also tainted with this key.
+	// SoakPool, ThpPool or ChurnPool; churn nodes are also tainted with this
+	// key.
 	PoolLabel = "nma-soak/pool"
 	SoakPool  = "soak"
 	ChurnPool = "churn"
+	// ThpPool is a single large node with transparent huge pages set to
+	// "always" (the soak and churn nodes keep AL2023's "madvise"). It runs the
+	// background mix at 1/10 scale, so THP's effect on the agent is measured
+	// separately from the madvise baselines.
+	ThpPool = "thp"
 
 	// FlavorLabel names the workload flavor of a pod.
 	FlavorLabel = "nma-soak/flavor"
@@ -45,6 +52,21 @@ const (
 
 //go:embed manifests/*.yaml
 var manifests embed.FS
+
+// backgroundPool is one rendering of background.yaml.
+type backgroundPool struct {
+	Params
+	Pool   string
+	Suffix string
+	// Divisor scales every replica count down.
+	Divisor int
+}
+
+// backgroundPools are the pools background.yaml is rendered for.
+var backgroundPools = []backgroundPool{
+	{Pool: SoakPool, Divisor: 1},
+	{Pool: ThpPool, Suffix: "-thp", Divisor: 10},
+}
 
 // Params are the values substituted into the manifests.
 type Params struct {
@@ -70,15 +92,26 @@ func Objects(p Params) ([]*unstructured.Unstructured, error) {
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
+	type file struct {
+		name string
+		data any
+	}
+	files := []file{{"namespace.yaml", p}}
+	for _, bg := range backgroundPools {
+		bg.Params = p
+		files = append(files, file{"background.yaml", bg})
+	}
+	files = append(files, file{"churn.yaml", p})
+
 	var objs []*unstructured.Unstructured
-	for _, name := range []string{"namespace.yaml", "background.yaml", "churn.yaml"} {
-		data, err := render(name, p)
+	for _, f := range files {
+		data, err := render(f.name, f.data)
 		if err != nil {
 			return nil, err
 		}
 		fileObjs, err := decodeUnstructured(data)
 		if err != nil {
-			return nil, fmt.Errorf("decoding %s: %w", name, err)
+			return nil, fmt.Errorf("decoding %s: %w", f.name, err)
 		}
 		objs = append(objs, fileObjs...)
 	}
@@ -132,17 +165,27 @@ func Apply(ctx context.Context, c client.Client, p Params) error {
 	return nil
 }
 
-func render(name string, p Params) ([]byte, error) {
+func render(name string, data any) ([]byte, error) {
 	raw, err := manifests.ReadFile("manifests/" + name)
 	if err != nil {
 		return nil, err
 	}
-	tpl, err := template.New(name).Option("missingkey=error").Parse(string(raw))
+	funcs := template.FuncMap{"scale": func(n int) (int, error) {
+		bg, ok := data.(backgroundPool)
+		if !ok {
+			return 0, errors.New("scale is only valid in background.yaml")
+		}
+		if n%bg.Divisor != 0 {
+			return 0, fmt.Errorf("%d doesn't divide by %d for pool %s", n, bg.Divisor, bg.Pool)
+		}
+		return n / bg.Divisor, nil
+	}}
+	tpl, err := template.New(name).Funcs(funcs).Option("missingkey=error").Parse(string(raw))
 	if err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if err := tpl.Execute(&buf, p); err != nil {
+	if err := tpl.Execute(&buf, data); err != nil {
 		return nil, fmt.Errorf("rendering %s: %w", name, err)
 	}
 	return buf.Bytes(), nil

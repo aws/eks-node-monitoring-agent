@@ -1,21 +1,28 @@
-# Steady background load for the NMA soak test: 1000 pods across the "soak"
-# node pool. The pool's kubelet maxPods (110) caps each node at roughly 100
-# workload pods, so the autoscaler settles at about 10 nodes. Each flavor
-# exercises a different set of NMA monitors.
+# Steady background load for the NMA soak test, rendered once per background
+# pool:
+# - "soak": 1000 pods. The pool's kubelet maxPods (110) caps each node at
+#   roughly 100 workload pods, so the autoscaler settles at about 10 nodes.
+# - "thp": the same mix scaled to 1/10 (100 pods) on the single THP-always
+#   node, with "-thp" names.
+# Each flavor exercises a different set of NMA monitors. The pool label is in
+# every selector, so the two sets of Deployments never select each other's
+# pods.
 #
-# Replica counts must sum to 1000 (enforced by workload_test.go).
+# Replica counts (before scaling) must sum to 1000 (enforced by
+# workload_test.go), and each must divide by 10.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: idle
+  name: idle{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: idle
 spec:
   # container and pod bookkeeping with minimal resource usage.
-  replicas: 290
+  replicas: {{ scale 290 }}
   selector:
     matchLabels: *labels
   template:
@@ -23,7 +30,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -41,15 +48,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web
+  name: web{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: web
 spec:
   # pod networking and probe traffic on every node.
-  replicas: 200
+  replicas: {{ scale 200 }}
   selector:
     matchLabels: *labels
   template:
@@ -57,7 +65,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -83,15 +91,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: cpu-burner
+  name: cpu-burner{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: cpu-burner
 spec:
   # a busy loop held to its CPU limit, so cgroups report constant throttling.
-  replicas: 100
+  replicas: {{ scale 100 }}
   selector:
     matchLabels: *labels
   template:
@@ -99,7 +108,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -118,15 +127,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: mem-steady
+  name: mem-steady{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: mem-steady
 spec:
   # holds 64Mi of resident memory for its whole life.
-  replicas: 100
+  replicas: {{ scale 100 }}
   selector:
     matchLabels: *labels
   template:
@@ -134,7 +144,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -145,7 +155,7 @@ spec:
       containers:
         - name: hold
           image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
-          command: ["/bin/bash", "-c", "x=$(head -c 64M /dev/zero | tr '\\0' a); exec sleep infinity"]
+          command: ["/bin/bash", "-c", "x=$(head -c 64M /dev/zero | tr '\\0' a); while :; do sleep 3600; done"]
           resources:
             requests: {cpu: 5m, memory: 80Mi}
             limits: {memory: 160Mi}
@@ -153,15 +163,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: logger
+  name: logger{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: logger
 spec:
   # 10 lines/s each to stdout, ~150 lines/s per node of container log volume.
-  replicas: 150
+  replicas: {{ scale 150 }}
   selector:
     matchLabels: *labels
   template:
@@ -169,7 +180,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -188,15 +199,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: multi-container
+  name: multi-container{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: multi-container
 spec:
   # several containers plus an init container per pod.
-  replicas: 140
+  replicas: {{ scale 140 }}
   selector:
     matchLabels: *labels
   template:
@@ -204,7 +216,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -247,15 +259,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: crashloop
+  name: crashloop{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: crashloop
 spec:
   # exits non-zero after 30s, so the runtime monitor sees repeated restarts.
-  replicas: 10
+  replicas: {{ scale 10 }}
   selector:
     matchLabels: *labels
   template:
@@ -263,7 +276,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -282,15 +295,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: oom
+  name: oom{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels: &labels
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: oom
 spec:
   # allocates past its 32Mi limit, so the kernel OOM-kills it on every start.
-  replicas: 10
+  replicas: {{ scale 10 }}
   selector:
     matchLabels: *labels
   template:
@@ -298,7 +312,7 @@ spec:
       labels: *labels
     spec:
       nodeSelector:
-        nma-soak/pool: soak
+        nma-soak/pool: {{ .Pool }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -317,11 +331,12 @@ spec:
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: short-jobs
+  name: short-jobs{{ .Suffix }}
   namespace: {{ .Namespace }}
   labels:
     app.kubernetes.io/part-of: nma-soak
     app.kubernetes.io/component: background
+    nma-soak/pool: {{ .Pool }}
     nma-soak/flavor: short-jobs
 spec:
   # low-rate pod churn on the soak nodes: 10 short-lived pods every minute.
@@ -331,19 +346,20 @@ spec:
   failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
-      parallelism: 10
-      completions: 10
+      parallelism: {{ scale 10 }}
+      completions: {{ scale 10 }}
       ttlSecondsAfterFinished: 120
       template:
         metadata:
           labels:
             app.kubernetes.io/part-of: nma-soak
             app.kubernetes.io/component: background
+            nma-soak/pool: {{ .Pool }}
             nma-soak/flavor: short-jobs
         spec:
           restartPolicy: Never
           nodeSelector:
-            nma-soak/pool: soak
+            nma-soak/pool: {{ .Pool }}
           containers:
             - name: job
               image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal

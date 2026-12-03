@@ -14,6 +14,7 @@
 //	SOAK_WINDOW            default "5h"
 //	ROLLOUT_TIMEOUT        default "30m"
 //	THRESHOLDS_FILE        optional, overrides the built-in thresholds.yaml
+//	NODE_LIFETIME          default "720h", for the long-term leak check
 //
 // It uses in-cluster credentials, or the current kubeconfig when run locally.
 package main
@@ -39,6 +40,7 @@ import (
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/churn"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/collector"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/controller"
+	"github.com/aws/eks-node-monitoring-agent/e2e/soak/longterm"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/publish"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/workload"
 )
@@ -57,6 +59,7 @@ type settings struct {
 	stage, efsID, namespace   string
 	requestParam, resultParam string
 	window, rolloutTimeout    time.Duration
+	nodeLifetime              time.Duration
 	thresholds                analysis.Thresholds
 }
 
@@ -83,6 +86,11 @@ func loadSettings() (settings, error) {
 	if s.rolloutTimeout, err = time.ParseDuration(envOr("ROLLOUT_TIMEOUT", controller.DefaultRolloutTimeout.String())); err != nil {
 		errs = append(errs, fmt.Errorf("ROLLOUT_TIMEOUT: %w", err))
 	}
+	if s.nodeLifetime, err = time.ParseDuration(envOr("NODE_LIFETIME", longterm.DefaultNodeLifetime.String())); err != nil {
+		errs = append(errs, fmt.Errorf("NODE_LIFETIME: %w", err))
+	} else if s.nodeLifetime <= 0 {
+		errs = append(errs, fmt.Errorf("NODE_LIFETIME (%s) must be positive", s.nodeLifetime))
+	}
 	if path := os.Getenv("THRESHOLDS_FILE"); path != "" {
 		data, err := os.ReadFile(path)
 		if err == nil {
@@ -93,6 +101,10 @@ func loadSettings() (settings, error) {
 		}
 	} else if s.thresholds, err = analysis.DefaultThresholds(); err != nil {
 		errs = append(errs, err)
+	}
+	// a window too short for trend checks would always fail as incomplete.
+	if need := s.thresholds.WarmUp.Duration + s.thresholds.MinTrendWindow.Duration; s.window < need {
+		errs = append(errs, fmt.Errorf("SOAK_WINDOW (%s) must be at least warmUp + minTrendWindow (%s)", s.window, need))
 	}
 	return s, errors.Join(errs...)
 }
@@ -130,7 +142,16 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	churner, err := churn.New(kube, churn.DefaultConfig(s.namespace, templates))
+	churner, err := churn.New(kube, churn.DefaultConfig(s.namespace, templates), log.With("component", "churn"))
+	if err != nil {
+		return err
+	}
+
+	cw := cloudwatch.NewFromConfig(awsCfg)
+	pub := publish.New(cw, s.stage)
+	ltCfg := longterm.DefaultConfig(s.stage, s.thresholds.WarmUp.Duration)
+	ltCfg.NodeLifetime = s.nodeLifetime
+	longTerm, err := longterm.New(kube, cw, ltCfg, log.With("component", "longterm"))
 	if err != nil {
 		return err
 	}
@@ -144,7 +165,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	},
 		controller.SSMStore{API: ssm.NewFromConfig(awsCfg)},
 		collector.New(kube, collector.NewAPIServerFetcher(kube), collector.DefaultConfig()),
-		publish.New(cloudwatch.NewFromConfig(awsCfg), s.stage),
+		pub,
 		controller.DaemonSetRollout{
 			Client:    kube,
 			Namespace: collector.DefaultAgentNamespace,
@@ -155,12 +176,32 @@ func run(ctx context.Context, log *slog.Logger) error {
 		log,
 	)
 
-	churnDone := make(chan error, 1)
-	go func() { churnDone <- churner.Run(ctx) }()
+	// if the churner stops, stop the controller too: the process exits, the
+	// pod restarts, and churn never silently stops while windows keep passing.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// the long-term check only alarms; it never stops the controller.
+	longTermDone := make(chan struct{})
+	go func() {
+		defer close(longTermDone)
+		longTerm.Run(runCtx, pub)
+	}()
+	defer func() { cancel(); <-longTermDone }()
 
-	err = c.Run(ctx, controller.DefaultCollectInterval, controller.DefaultTickInterval)
-	stop := <-churnDone
-	return errors.Join(err, stop)
+	churnDone := make(chan error, 1)
+	go func() {
+		defer cancel()
+		churnDone <- churner.Run(runCtx)
+	}()
+
+	err = c.Run(runCtx, controller.DefaultCollectInterval, controller.DefaultTickInterval)
+	cancel()
+	churnErr := <-churnDone
+	if churnErr == nil && ctx.Err() == nil && err == nil {
+		// nothing asked us to stop, so the churner exited on its own.
+		churnErr = errors.New("churner stopped unexpectedly")
+	}
+	return errors.Join(err, churnErr)
 }
 
 func envOr(key, fallback string) string {

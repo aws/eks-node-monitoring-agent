@@ -8,7 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -90,12 +93,14 @@ type Stats struct {
 	// SkippedAtCapacity counts creations skipped because MaxInFlight pods
 	// were already tracked.
 	SkippedAtCapacity uint64
+	// Ready counts pods that became Ready.
+	Ready uint64
 	// Failed counts pods that reached the Failed phase before their lifetime.
 	Failed uint64
 	// NeverReady counts pods deleted at the end of their lifetime without
 	// ever becoming Ready.
 	NeverReady uint64
-	// InFlight is the number of pods currently tracked.
+	// InFlight is the number of pods tracked as of the latest reap.
 	InFlight int
 	// StartLatencies are the creation-to-Ready times observed since the
 	// previous Stats call.
@@ -107,46 +112,69 @@ type trackedPod struct {
 	ready   bool
 }
 
+// latencyBuffer bounds the start latencies held between Stats calls. reap
+// drops latencies rather than block when it's full.
+const latencyBuffer = 4096
+
 // Churner creates churn pods at a fixed rate and deletes them once they reach
 // their lifetime.
+//
+// Run's create loop and the reap loop share no mutable state except through
+// atomics and the latencies channel, so each field has a single writer.
 type Churner struct {
 	client   kubernetes.Interface
 	cfg      Config
+	log      *slog.Logger
 	limiter  *rate.Limiter
 	selector labels.Selector
 	now      func() time.Time
 
-	mu       sync.Mutex
-	next     int
+	// next is only touched by the create loop.
+	next int
+	// inFlight is only touched by reap. tracked is len(inFlight) after the
+	// latest reap, read by createOne for the MaxInFlight check, so the cap
+	// trails by up to one reap interval of creations.
 	inFlight map[string]*trackedPod
-	stats    Stats
+	tracked  atomic.Int64
+
+	// written by the create loop, read by Stats.
+	created, createErrors, skippedAtCapacity atomic.Uint64
+	// written by reap, read by Stats.
+	deleted, deleteErrors, ready, failed, neverReady atomic.Uint64
+	// latencies carries start latencies from reap to Stats.
+	latencies chan time.Duration
 }
 
-// New returns a Churner for cfg.
-func New(client kubernetes.Interface, cfg Config) (*Churner, error) {
+// New returns a Churner for cfg. log may be nil.
+func New(client kubernetes.Interface, cfg Config, log *slog.Logger) (*Churner, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Churner{
 		client: client,
 		cfg:    cfg,
+		log:    log,
 		// a burst of 1 spreads creations evenly instead of in bursts.
 		limiter: rate.NewLimiter(rate.Limit(cfg.PodsPerMinute/60), 1),
 		selector: labels.SelectorFromSet(labels.Set{
 			workload.PartOfLabel:    workload.PartOfValue,
 			workload.ComponentLabel: workload.ChurnComponent,
 		}),
-		now:      time.Now,
-		inFlight: make(map[string]*trackedPod),
+		now:       time.Now,
+		inFlight:  make(map[string]*trackedPod),
+		latencies: make(chan time.Duration, latencyBuffer),
 	}, nil
 }
 
 // Run churns pods until ctx is cancelled. Churn pods left behind by a
 // previous run are adopted and deleted once they reach their lifetime.
 func (c *Churner) Run(ctx context.Context) error {
-	if err := c.reap(ctx); err != nil {
-		return fmt.Errorf("adopting existing churn pods: %w", err)
-	}
+	// a failed first reap is retried by the periodic ones, which also adopt
+	// leftover pods, so it mustn't stop churn.
+	c.reapAndLog(ctx)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -159,8 +187,7 @@ func (c *Churner) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				// errors are transient API failures; the next tick retries.
-				_ = c.reap(ctx)
+				c.reapAndLog(ctx)
 			}
 		}
 	}()
@@ -175,40 +202,55 @@ func (c *Churner) Run(ctx context.Context) error {
 	return nil
 }
 
+func (c *Churner) reapAndLog(ctx context.Context) {
+	// errors are transient API failures; the next reap retries.
+	if err := c.reap(ctx); err != nil && ctx.Err() == nil {
+		c.log.Warn("reaping churn pods", "error", err)
+	}
+}
+
 // Stats returns the current counters and drains the start latencies.
 func (c *Churner) Stats() Stats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := c.stats
-	s.InFlight = len(c.inFlight)
-	c.stats.StartLatencies = nil
-	return s
+	s := Stats{
+		Created:           c.created.Load(),
+		Deleted:           c.deleted.Load(),
+		CreateErrors:      c.createErrors.Load(),
+		DeleteErrors:      c.deleteErrors.Load(),
+		SkippedAtCapacity: c.skippedAtCapacity.Load(),
+		Ready:             c.ready.Load(),
+		Failed:            c.failed.Load(),
+		NeverReady:        c.neverReady.Load(),
+		InFlight:          int(c.tracked.Load()),
+	}
+	for {
+		select {
+		case l := <-c.latencies:
+			s.StartLatencies = append(s.StartLatencies, l)
+		default:
+			return s
+		}
+	}
 }
 
 // createOne creates the next pod in the round-robin, unless MaxInFlight pods
-// are already tracked.
+// were tracked at the latest reap. reap adopts the new pod.
 func (c *Churner) createOne(ctx context.Context) {
-	c.mu.Lock()
-	if len(c.inFlight) >= c.cfg.MaxInFlight {
-		c.stats.SkippedAtCapacity++
-		c.mu.Unlock()
+	if c.tracked.Load() >= int64(c.cfg.MaxInFlight) {
+		c.skippedAtCapacity.Add(1)
 		return
 	}
 	tpl := c.cfg.Templates[c.next%len(c.cfg.Templates)]
 	c.next++
-	c.mu.Unlock()
 
 	pod := c.podFromTemplate(tpl)
-	created, err := c.client.CoreV1().Pods(c.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err != nil {
-		c.stats.CreateErrors++
+	if _, err := c.client.CoreV1().Pods(c.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		c.createErrors.Add(1)
+		if ctx.Err() == nil {
+			c.log.Warn("creating churn pod", "pod", pod.Name, "error", err)
+		}
 		return
 	}
-	c.stats.Created++
-	c.inFlight[created.Name] = &trackedPod{created: c.creationTime(created)}
+	c.created.Add(1)
 }
 
 func (c *Churner) podFromTemplate(tpl corev1.Pod) *corev1.Pod {
@@ -224,9 +266,10 @@ func (c *Churner) podFromTemplate(tpl corev1.Pod) *corev1.Pod {
 	return pod
 }
 
-// reap reconciles tracked pods with the cluster: it records start latencies,
-// adopts untracked churn pods, forgets pods that disappeared, and deletes
-// pods that failed or reached their lifetime.
+// reap reconciles tracked pods with the cluster: it adopts untracked churn
+// pods (including the ones createOne just made), records start latencies,
+// forgets pods that disappeared, and deletes pods that failed or reached
+// their lifetime. Only one reap runs at a time.
 func (c *Churner) reap(ctx context.Context) error {
 	list, err := c.client.CoreV1().Pods(c.cfg.Namespace).List(ctx, metav1.ListOptions{LabelSelector: c.selector.String()})
 	if err != nil {
@@ -235,7 +278,6 @@ func (c *Churner) reap(ctx context.Context) error {
 
 	now := c.now()
 	var toDelete []string
-	c.mu.Lock()
 	seen := make(map[string]bool, len(list.Items))
 	for i := range list.Items {
 		pod := &list.Items[i]
@@ -250,17 +292,21 @@ func (c *Churner) reap(ctx context.Context) error {
 		}
 		if readyAt, isReady := readyTime(pod); isReady && !tracked.ready {
 			tracked.ready = true
+			c.ready.Add(1)
 			if !pod.CreationTimestamp.IsZero() {
-				c.stats.StartLatencies = append(c.stats.StartLatencies, readyAt.Sub(pod.CreationTimestamp.Time))
+				select {
+				case c.latencies <- readyAt.Sub(pod.CreationTimestamp.Time):
+				default:
+				}
 			}
 		}
 		switch {
 		case pod.Status.Phase == corev1.PodFailed:
-			c.stats.Failed++
+			c.failed.Add(1)
 			toDelete = append(toDelete, pod.Name)
 		case now.Sub(tracked.created) >= c.cfg.Lifetime:
 			if !tracked.ready {
-				c.stats.NeverReady++
+				c.neverReady.Add(1)
 			}
 			toDelete = append(toDelete, pod.Name)
 		}
@@ -270,21 +316,19 @@ func (c *Churner) reap(ctx context.Context) error {
 			delete(c.inFlight, name)
 		}
 	}
-	c.mu.Unlock()
 
 	var errs []error
 	for _, name := range toDelete {
 		err := c.client.CoreV1().Pods(c.cfg.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
-		c.mu.Lock()
 		if err != nil && !apierrors.IsNotFound(err) {
-			c.stats.DeleteErrors++
-			errs = append(errs, err)
-		} else {
-			c.stats.Deleted++
-			delete(c.inFlight, name)
+			c.deleteErrors.Add(1)
+			errs = append(errs, fmt.Errorf("deleting %s: %w", name, err))
+			continue
 		}
-		c.mu.Unlock()
+		c.deleted.Add(1)
+		delete(c.inFlight, name)
 	}
+	c.tracked.Store(int64(len(c.inFlight)))
 	return errors.Join(errs...)
 }
 

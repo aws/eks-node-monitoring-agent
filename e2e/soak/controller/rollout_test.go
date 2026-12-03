@@ -58,3 +58,13 @@ func TestDaemonSetRollout(t *testing.T) {
 		assert.Contains(t, detail, "not found")
 	})
 }
+
+func TestDaemonSetDesiredAgents(t *testing.T) {
+	ds := agentDaemonSet(image, appsv1.DaemonSetStatus{DesiredNumberScheduled: 11})
+	n, err := DaemonSetRollout{Client: fake.NewClientset(ds), Namespace: "kube-system", Name: DefaultAgentDaemonSet}.DesiredAgents(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 11, n)
+
+	_, err = DaemonSetRollout{Client: fake.NewClientset(), Namespace: "kube-system", Name: DefaultAgentDaemonSet}.DesiredAgents(context.Background())
+	assert.Error(t, err, "a missing DaemonSet is an error, so the window fails rather than expecting zero agents")
+}

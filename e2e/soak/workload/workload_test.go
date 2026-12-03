@@ -18,10 +18,14 @@ func TestObjects(t *testing.T) {
 	require.NotEmpty(t, objs)
 	assert.Equal(t, "Namespace", objs[0].GetKind(), "the namespace must be applied first")
 
-	var backgroundReplicas int32
+	backgroundReplicas := map[string]int32{}
+	names := map[string]bool{}
 	kinds := map[string]int{}
 	for _, obj := range objs {
 		kinds[obj.GetKind()]++
+		key := obj.GetKind() + "/" + obj.GetName()
+		assert.False(t, names[key], "%s is rendered twice", key)
+		names[key] = true
 		assert.Equal(t, PartOfValue, obj.GetLabels()[PartOfLabel], "%s %s is missing the part-of label", obj.GetKind(), obj.GetName())
 		if obj.GetKind() == "Namespace" || obj.GetKind() == "StorageClass" {
 			continue
@@ -32,15 +36,18 @@ func TestObjects(t *testing.T) {
 			var dep appsv1.Deployment
 			require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &dep))
 			require.NotNil(t, dep.Spec.Replicas)
-			backgroundReplicas += *dep.Spec.Replicas
-			assert.Equal(t, SoakPool, dep.Spec.Template.Spec.NodeSelector[PoolLabel], "deployment %s must run on the soak pool", dep.Name)
+			pool := dep.Spec.Template.Spec.NodeSelector[PoolLabel]
+			assert.Contains(t, []string{SoakPool, ThpPool}, pool, "deployment %s must run on a background pool", dep.Name)
+			backgroundReplicas[pool] += *dep.Spec.Replicas
 			assert.Equal(t, dep.Spec.Selector.MatchLabels, dep.Spec.Template.Labels, "deployment %s selector must match its pods", dep.Name)
+			assert.Equal(t, pool, dep.Spec.Selector.MatchLabels[PoolLabel], "deployment %s must select on its pool, so the pools' deployments don't share pods", dep.Name)
 			for _, c := range dep.Spec.Template.Spec.Containers {
 				assert.False(t, c.Resources.Limits.Memory().IsZero(), "deployment %s container %s needs a memory limit", dep.Name, c.Name)
 			}
 		}
 	}
-	assert.EqualValues(t, 1000, backgroundReplicas, "background deployments should total 1000 pods")
+	assert.EqualValues(t, map[string]int32{SoakPool: 1000, ThpPool: 100}, backgroundReplicas,
+		"1000 background pods on the soak pool and the same mix at 1/10 on the THP node")
 	for _, kind := range []string{"Namespace", "Deployment", "CronJob", "StorageClass", "PersistentVolumeClaim", "ServiceAccount", "NetworkPolicy"} {
 		assert.Positive(t, kinds[kind], "expected at least one %s", kind)
 	}
@@ -101,4 +108,27 @@ func TestChurnPodTemplates(t *testing.T) {
 		containerCounts[len(spec.Containers)] = true
 	}
 	assert.GreaterOrEqual(t, len(containerCounts), 2, "churn flavors should vary in container count")
+}
+
+func TestThpBackgroundMirrorsSoak(t *testing.T) {
+	objs, err := Objects(testParams)
+	require.NoError(t, err)
+	replicas := map[string]map[string]int32{}
+	for _, obj := range objs {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		var dep appsv1.Deployment
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &dep))
+		pool := dep.Spec.Template.Spec.NodeSelector[PoolLabel]
+		if replicas[pool] == nil {
+			replicas[pool] = map[string]int32{}
+		}
+		replicas[pool][dep.Labels[FlavorLabel]] = *dep.Spec.Replicas
+	}
+	require.NotEmpty(t, replicas[SoakPool])
+	for flavor, n := range replicas[SoakPool] {
+		assert.Equal(t, n/10, replicas[ThpPool][flavor], "flavor %s on the THP node", flavor)
+	}
+	assert.Len(t, replicas[ThpPool], len(replicas[SoakPool]))
 }

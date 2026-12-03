@@ -1,6 +1,6 @@
 // Package collector samples the memory and resource signals of every NMA pod
-// on the soak cluster: Go heap and runtime memory and goroutines from the
-// agent's own /metrics endpoint, RSS and open FDs from its process collector,
+// on the soak cluster: Go heap and runtime memory, goroutines and OS threads
+// from the agent's own /metrics endpoint, RSS and open FDs from its process collector,
 // the container working set from kubelet cAdvisor, and restarts from pod
 // status.
 package collector
@@ -47,6 +47,10 @@ const (
 	Goroutines = "Goroutines"
 	// OpenFDs is process_open_fds.
 	OpenFDs = "OpenFDs"
+	// Threads is go_threads: OS threads the Go runtime has created. The
+	// runtime never releases them, so goroutines stuck in blocking syscalls or
+	// cgo leak threads (and their stacks) while Goroutines stays flat.
+	Threads = "Threads"
 	// Restarts is the agent container's restart count.
 	Restarts = "Restarts"
 	// OOMKilled is 1 when the agent container's last termination was an OOM kill.
@@ -64,6 +68,7 @@ var agentMetrics = map[string]string{
 	"process_resident_memory_bytes": RSS,
 	"go_goroutines":                 Goroutines,
 	"process_open_fds":              OpenFDs,
+	"go_threads":                    Threads,
 }
 
 const (
@@ -79,8 +84,8 @@ type Sample struct {
 	Time time.Time
 	Node string
 	Pod  string
-	// Pool is the node's soak pool label (workload.SoakPool or
-	// workload.ChurnPool), empty for nodes outside the soak pools.
+	// Pool is the node's soak pool label (workload.SoakPool, ThpPool or
+	// ChurnPool), empty for nodes outside the soak pools.
 	Pool   string
 	Values map[string]float64
 }
@@ -126,15 +131,31 @@ type Config struct {
 	Selector    string
 	Container   string
 	MetricsPort int
+	// SampleTimeout bounds each API request, so an agent that accepts the
+	// connection and never answers becomes a sampling error on its node
+	// instead of blocking the collector. The API server treats the proxy
+	// subresource as long-running and doesn't time it out itself.
+	SampleTimeout time.Duration
 }
+
+// DefaultSampleTimeout is the per-request timeout for sampling.
+const DefaultSampleTimeout = 15 * time.Second
+
+// Errors is returned by Collect when some agents couldn't be sampled; it
+// holds one error per agent pod that failed.
+type Errors []error
+
+func (e Errors) Error() string   { return errors.Join(e...).Error() }
+func (e Errors) Unwrap() []error { return e }
 
 // DefaultConfig matches the agent as installed by the chart or EKS add-on.
 func DefaultConfig() Config {
 	return Config{
-		Namespace:   DefaultAgentNamespace,
-		Selector:    DefaultAgentSelector,
-		Container:   DefaultAgentContainer,
-		MetricsPort: DefaultMetricsPort,
+		Namespace:     DefaultAgentNamespace,
+		Selector:      DefaultAgentSelector,
+		Container:     DefaultAgentContainer,
+		MetricsPort:   DefaultMetricsPort,
+		SampleTimeout: DefaultSampleTimeout,
 	}
 }
 
@@ -154,11 +175,13 @@ func New(client kubernetes.Interface, fetcher Fetcher, cfg Config) *Collector {
 // Collect samples every scheduled agent pod. A pod that can't be sampled is
 // skipped and its error returned alongside the samples that succeeded.
 func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
-	pods, err := c.client.CoreV1().Pods(c.cfg.Namespace).List(ctx, metav1.ListOptions{LabelSelector: c.cfg.Selector})
+	listCtx, cancel := c.withTimeout(ctx)
+	defer cancel()
+	pods, err := c.client.CoreV1().Pods(c.cfg.Namespace).List(listCtx, metav1.ListOptions{LabelSelector: c.cfg.Selector})
 	if err != nil {
 		return nil, fmt.Errorf("listing agent pods: %w", err)
 	}
-	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	nodes, err := c.client.CoreV1().Nodes().List(listCtx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing nodes: %w", err)
 	}
@@ -168,13 +191,15 @@ func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
 	}
 
 	var samples []Sample
-	var errs []error
+	var errs Errors
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.Spec.NodeName == "" || pod.DeletionTimestamp != nil {
 			continue
 		}
-		sample, err := c.sample(ctx, pod)
+		podCtx, cancel := c.withTimeout(ctx)
+		sample, err := c.sample(podCtx, pod)
+		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("sampling %s on %s: %w", pod.Name, pod.Spec.NodeName, err))
 			continue
@@ -182,7 +207,17 @@ func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
 		sample.Pool = pools[pod.Spec.NodeName]
 		samples = append(samples, sample)
 	}
-	return samples, errors.Join(errs...)
+	if len(errs) > 0 {
+		return samples, errs
+	}
+	return samples, nil
+}
+
+func (c *Collector) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.cfg.SampleTimeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, c.cfg.SampleTimeout)
 }
 
 func (c *Collector) sample(ctx context.Context, pod *corev1.Pod) (Sample, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -152,7 +153,7 @@ func TestPublishResult(t *testing.T) {
 	}{
 		"pass": {
 			result: analysis.Result{Verdict: analysis.VerdictPass},
-			want:   map[string]float64{LeakDetected: 0, ThresholdBreach: 0, AgentRestarted: 0, VerdictFailed: 0},
+			want:   map[string]float64{LeakDetected: 0, ThresholdBreach: 0, AgentRestarted: 0, VerdictFailed: 0, WindowIncomplete: 0},
 		},
 		"leak": {
 			result: analysis.Result{Verdict: analysis.VerdictFail, Findings: []analysis.Finding{{Check: analysis.CheckSlope}}},
@@ -161,6 +162,10 @@ func TestPublishResult(t *testing.T) {
 		"record only": {
 			result: analysis.Result{Verdict: analysis.VerdictRecordOnly, Findings: []analysis.Finding{{Check: analysis.CheckPeak}, {Check: analysis.CheckOOMKilled}}},
 			want:   map[string]float64{LeakDetected: 0, ThresholdBreach: 1, AgentRestarted: 1, VerdictFailed: 0},
+		},
+		"incomplete": {
+			result: analysis.Result{Verdict: analysis.VerdictFail, Findings: []analysis.Finding{{Check: analysis.CheckMissingNodes}}},
+			want:   map[string]float64{LeakDetected: 0, VerdictFailed: 1, WindowIncomplete: 1},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -178,4 +183,30 @@ func TestPublishHeartbeat(t *testing.T) {
 	require.NoError(t, New(cw, "beta").PublishHeartbeat(context.Background(), now))
 	hb := find(t, cw.data(), Heartbeat, map[string]string{"Stage": "beta"})
 	assert.Equal(t, 1.0, aws.ToFloat64(hb.Value))
+}
+
+func TestPublishSampleErrors(t *testing.T) {
+	cw := &fakeCloudWatch{}
+	require.NoError(t, New(cw, "beta").PublishSampleErrors(context.Background(), 3, now))
+	d := find(t, cw.data(), SampleErrors, map[string]string{"Stage": "beta"})
+	assert.Equal(t, 3.0, aws.ToFloat64(d.Value))
+}
+
+func TestPublishLongTerm(t *testing.T) {
+	cw := &fakeCloudWatch{}
+	r := LongTermResult{
+		Time: now, Leak: true, Skipped: 2, WorstSlopeBytesPerHour: 512 * 1024, MinHoursToOOM: math.Inf(1),
+		TrendingByPool: map[string]int{"soak": 3},
+		Nodes:          []LongTermNode{{Node: "sys-0", Pool: "system"}},
+	}
+	require.NoError(t, New(cw, "beta").PublishLongTerm(context.Background(), r))
+	stage := map[string]string{"Stage": "beta"}
+	assert.Equal(t, 1.0, aws.ToFloat64(find(t, cw.data(), LongTermLeak, stage).Value))
+	assert.Equal(t, 2.0, aws.ToFloat64(find(t, cw.data(), LongTermNodesSkipped, stage).Value))
+	assert.Equal(t, 512.0*1024, aws.ToFloat64(find(t, cw.data(), LongTermSlopeBytesPerHour, stage).Value))
+	assert.Equal(t, float64(maxHoursToOOM), aws.ToFloat64(find(t, cw.data(), TimeToOOMHours, stage).Value), "+Inf is capped")
+	for pool, want := range map[string]float64{"soak": 3, "churn": 0, "thp": 0, "system": 0} {
+		got := find(t, cw.data(), NodesTrendingToOOM, map[string]string{"Stage": "beta", "Pool": pool})
+		assert.Equal(t, want, aws.ToFloat64(got.Value), pool)
+	}
 }

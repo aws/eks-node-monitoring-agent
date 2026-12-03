@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -83,6 +84,7 @@ type Metrics interface {
 	PublishChurn(ctx context.Context, stats churn.Stats, now time.Time) error
 	PublishResult(ctx context.Context, result analysis.Result, now time.Time) error
 	PublishHeartbeat(ctx context.Context, now time.Time) error
+	PublishSampleErrors(ctx context.Context, failed int, now time.Time) error
 }
 
 // RolloutChecker reports whether the agent has finished rolling out.
@@ -90,6 +92,9 @@ type RolloutChecker interface {
 	// RolledOut reports whether every agent pod is available and, when
 	// imageURI is set, running it. detail explains why not.
 	RolledOut(ctx context.Context, imageURI string) (done bool, detail string, err error)
+	// DesiredAgents is how many agent pods should be running, i.e. how many
+	// nodes a window should have data from.
+	DesiredAgents(ctx context.Context) (int, error)
 }
 
 // ChurnStats exposes the churner's counters.
@@ -141,10 +146,16 @@ type Controller struct {
 	// release is the release being rolled out or evaluated, nil during a
 	// rolling window between releases.
 	release *ReleaseResult
-	// handled is the last release ID that reached a final status.
-	handled     string
+	// handled is the last request that reached a final status. Requests are
+	// compared whole, so reusing a release ID with a different image still
+	// gets its own window.
+	handled     Request
 	windowStart time.Time
 	samples     []collector.Sample
+	// lastChurn is the churn stats from the latest tick; windowChurn is the
+	// snapshot taken when the current window started.
+	lastChurn   churn.Stats
+	windowChurn churn.Stats
 }
 
 // New returns a Controller. Call Start before Tick or Collect.
@@ -168,7 +179,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
 			c.log.Warn("ignoring unreadable previous result", "error", err)
 		} else if isFinal(prev.Status) {
-			c.handled = prev.ReleaseID
+			c.handled = prev.Request
 		}
 	}
 	c.startRollingWindow()
@@ -200,8 +211,21 @@ func (c *Controller) Run(ctx context.Context, collectInterval, tickInterval time
 // current window.
 func (c *Controller) Collect(ctx context.Context) {
 	samples, err := c.sampler.Collect(ctx)
+	failed := 0
 	if err != nil {
 		c.log.Warn("collecting agent samples", "error", err)
+		var perPod collector.Errors
+		if errors.As(err, &perPod) {
+			failed = len(perPod)
+		} else {
+			// the collection as a whole failed, e.g. listing the agent pods.
+			failed = 1
+		}
+	}
+	// published every collection, including zero, so a node that stops
+	// answering shows on the dashboard before the window ends.
+	if err := c.metrics.PublishSampleErrors(ctx, failed, c.now()); err != nil {
+		c.log.Warn("publishing sample errors", "error", err)
 	}
 	if len(samples) == 0 {
 		return
@@ -222,7 +246,8 @@ func (c *Controller) Tick(ctx context.Context) {
 		c.log.Warn("publishing heartbeat", "error", err)
 	}
 	if c.churn != nil {
-		if err := c.metrics.PublishChurn(ctx, c.churn.Stats(), now); err != nil {
+		c.lastChurn = c.churn.Stats()
+		if err := c.metrics.PublishChurn(ctx, c.lastChurn, now); err != nil {
 			c.log.Warn("publishing churn stats", "error", err)
 		}
 	}
@@ -252,10 +277,10 @@ func (c *Controller) pollRequest(ctx context.Context) error {
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		return fmt.Errorf("parsing %s: %w", c.cfg.RequestParameter, err)
 	}
-	if req.ReleaseID == "" || req.ReleaseID == c.handled {
+	if req.ReleaseID == "" || req == c.handled {
 		return nil
 	}
-	if c.release != nil && c.release.ReleaseID == req.ReleaseID {
+	if c.release != nil && c.release.Request == req {
 		return nil
 	}
 	now := c.now()
@@ -282,6 +307,7 @@ func (c *Controller) checkRollout(ctx context.Context, now time.Time) {
 		c.phase = phaseEvaluating
 		c.windowStart = now
 		c.samples = nil
+		c.windowChurn = c.lastChurn
 		c.release.Status = StatusEvaluating
 		c.release.WindowStart = &now
 		c.writeResult(ctx, c.release, now)
@@ -293,14 +319,29 @@ func (c *Controller) checkRollout(ctx context.Context, now time.Time) {
 		c.release.Verdict = analysis.VerdictFail
 		c.release.Detail = fmt.Sprintf("agent did not roll out within %s: %s", c.cfg.RolloutTimeout, detail)
 		c.writeResult(ctx, c.release, now)
-		c.handled = c.release.ReleaseID
+		c.handled = c.release.Request
 		c.release = nil
 		c.startRollingWindow()
 	}
 }
 
 func (c *Controller) finishWindow(ctx context.Context, now time.Time) {
-	result := analysis.Analyze(c.samples, c.windowStart, now, c.cfg.Thresholds)
+	window := analysis.Window{Start: c.windowStart, End: now}
+	expected, err := c.rollout.DesiredAgents(ctx)
+	if err != nil {
+		// zero fails the window rather than trusting whichever nodes were
+		// sampled.
+		c.log.Warn("counting expected agents", "error", err)
+		expected = 0
+	}
+	window.ExpectedNodes = expected
+	if c.churn != nil {
+		window.Churn = &analysis.ChurnActivity{
+			Created: c.lastChurn.Created - c.windowChurn.Created,
+			Ready:   c.lastChurn.Ready - c.windowChurn.Ready,
+		}
+	}
+	result := analysis.Analyze(c.samples, window, c.cfg.Thresholds)
 	c.log.Info("window finished", "verdict", result.Verdict, "nodes", result.Nodes, "findings", len(result.Findings), "release", c.release != nil)
 	for _, f := range result.Findings {
 		c.log.Warn("finding", "node", f.Node, "signal", f.Signal, "check", f.Check, "message", f.Message)
@@ -314,7 +355,7 @@ func (c *Controller) finishWindow(ctx context.Context, now time.Time) {
 		c.release.WindowEnd = &now
 		c.release.Analysis = &result
 		c.writeResult(ctx, c.release, now)
-		c.handled = c.release.ReleaseID
+		c.handled = c.release.Request
 		c.release = nil
 	}
 	c.startRollingWindow()
@@ -326,6 +367,7 @@ func (c *Controller) startRollingWindow() {
 	c.phase = phaseEvaluating
 	c.windowStart = c.now()
 	c.samples = nil
+	c.windowChurn = c.lastChurn
 }
 
 func (c *Controller) writeResult(ctx context.Context, result *ReleaseResult, now time.Time) {

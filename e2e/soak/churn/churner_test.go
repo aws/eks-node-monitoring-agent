@@ -2,6 +2,7 @@ package churn
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,9 @@ import (
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/workload"
 )
@@ -41,7 +44,7 @@ func newTestChurner(t *testing.T, mutate func(*Config), objs ...*corev1.Pod) (*C
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	c, err := New(client, cfg)
+	c, err := New(client, cfg, nil)
 	require.NoError(t, err)
 	now := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
 	c.now = func() time.Time { return now }
@@ -84,9 +87,12 @@ func TestCreateOneRoundRobin(t *testing.T) {
 
 func TestCreateOneRespectsMaxInFlight(t *testing.T) {
 	c, client, _ := newTestChurner(t, func(cfg *Config) { cfg.MaxInFlight = 2 })
-	for range 3 {
-		c.createOne(context.Background())
-	}
+	ctx := context.Background()
+	c.createOne(ctx)
+	c.createOne(ctx)
+	// the cap applies to what the latest reap tracked.
+	require.NoError(t, c.reap(ctx))
+	c.createOne(ctx)
 	assert.Len(t, listPods(t, client), 2)
 	stats := c.Stats()
 	assert.EqualValues(t, 2, stats.Created)
@@ -99,6 +105,7 @@ func TestReapDeletesPodsAtLifetime(t *testing.T) {
 	ctx := context.Background()
 	c.createOne(ctx)
 	c.createOne(ctx)
+	require.NoError(t, c.reap(ctx), "reap adopts the new pods")
 
 	*now = now.Add(DefaultLifetime - time.Second)
 	require.NoError(t, c.reap(ctx))
@@ -166,6 +173,7 @@ func TestReapRecordsStartLatencyAndFailures(t *testing.T) {
 
 	stats := c.Stats()
 	assert.Equal(t, []time.Duration{3 * time.Second}, stats.StartLatencies)
+	assert.EqualValues(t, 1, stats.Ready)
 	assert.EqualValues(t, 1, stats.Failed)
 	assert.Empty(t, c.Stats().StartLatencies, "start latencies are drained by Stats")
 
@@ -182,8 +190,39 @@ func TestRunChurnsUntilCancelled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
+	// read Stats while Run churns, so -race checks the create loop, the reap
+	// loop and Stats readers share state safely.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_ = c.Stats()
+		}
+	}()
 	require.NoError(t, c.Run(ctx))
+	<-done
 	stats := c.Stats()
 	assert.Positive(t, stats.Created)
-	assert.Len(t, listPods(t, client), stats.InFlight)
+	assert.LessOrEqual(t, stats.InFlight, len(listPods(t, client)), "the tracked count trails creations by at most one reap")
+}
+
+func TestRunKeepsChurningWhenFirstReapFails(t *testing.T) {
+	c, client, _ := newTestChurner(t, func(cfg *Config) {
+		cfg.PodsPerMinute = 60 * 100
+		cfg.ReapInterval = 10 * time.Millisecond
+	})
+	c.now = time.Now
+	failures := 1
+	client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failures > 0 {
+			failures--
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	require.NoError(t, c.Run(ctx))
+	assert.Positive(t, c.Stats().Created, "a failed first reap doesn't stop churn")
 }

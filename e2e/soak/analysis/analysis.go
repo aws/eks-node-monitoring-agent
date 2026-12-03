@@ -74,6 +74,13 @@ const (
 	CheckRestarts     Check = "Restarts"
 	CheckOOMKilled    Check = "OOMKilled"
 	CheckPodReplaced  Check = "PodReplaced"
+	// CheckMissingNodes fails a window in which fewer agents than expected
+	// have enough data for the trend checks, e.g. a node whose sampling
+	// failed every time.
+	CheckMissingNodes Check = "MissingNodes"
+	// CheckChurnInactive fails a window in which no churn pod was created or
+	// none became Ready, so the churn load the soak relies on didn't run.
+	CheckChurnInactive Check = "ChurnInactive"
 )
 
 // Finding is one failed check.
@@ -92,14 +99,38 @@ type SignalSummary struct {
 	MaxSlopePerHour float64 `json:"maxSlopePerHour,omitempty"`
 }
 
+// Window describes the window to analyse and what it should contain.
+type Window struct {
+	Start, End time.Time
+	// ExpectedNodes is how many agents should have trend data, e.g. the agent
+	// DaemonSet's desired count at the end of the window. Zero means the count
+	// is unknown, which fails the window rather than trusting whichever
+	// nodes happened to be sampled.
+	ExpectedNodes int
+	// Churn is the churn activity during the window. Nil skips the churn
+	// check, for soaks that don't run churn.
+	Churn *ChurnActivity
+}
+
+// ChurnActivity counts churn pods created and that became Ready in a window.
+type ChurnActivity struct {
+	Created uint64 `json:"created"`
+	Ready   uint64 `json:"ready"`
+}
+
 // Result is the outcome of analysing one window.
 type Result struct {
-	Verdict     Verdict                  `json:"verdict"`
-	WindowStart time.Time                `json:"windowStart"`
-	WindowEnd   time.Time                `json:"windowEnd"`
-	Nodes       int                      `json:"nodes"`
-	Findings    []Finding                `json:"findings,omitempty"`
-	Signals     map[string]SignalSummary `json:"signals"`
+	Verdict     Verdict   `json:"verdict"`
+	WindowStart time.Time `json:"windowStart"`
+	WindowEnd   time.Time `json:"windowEnd"`
+	Nodes       int       `json:"nodes"`
+	// NodesWithTrend is how many nodes had enough data for the trend checks,
+	// out of ExpectedNodes.
+	NodesWithTrend int                      `json:"nodesWithTrend"`
+	ExpectedNodes  int                      `json:"expectedNodes"`
+	Churn          *ChurnActivity           `json:"churn,omitempty"`
+	Findings       []Finding                `json:"findings,omitempty"`
+	Signals        map[string]SignalSummary `json:"signals"`
 	// Notes record checks that were skipped, e.g. a node with too little
 	// data for trend checks.
 	Notes []string `json:"notes,omitempty"`
@@ -120,13 +151,19 @@ type point struct {
 	v float64
 }
 
-// Analyze checks the samples taken in [start, end].
-func Analyze(samples []collector.Sample, start, end time.Time, th Thresholds) Result {
-	result := Result{WindowStart: start, WindowEnd: end, Signals: map[string]SignalSummary{}}
+// Analyze checks the samples taken in the window.
+// Incomplete reports whether the window lacked the data for a verdict: no
+// samples, agents without enough data, or no churn.
+func (r Result) Incomplete() bool {
+	return r.Has(CheckNoData, CheckMissingNodes, CheckChurnInactive)
+}
+
+func Analyze(samples []collector.Sample, w Window, th Thresholds) Result {
+	result := Result{WindowStart: w.Start, WindowEnd: w.End, ExpectedNodes: w.ExpectedNodes, Churn: w.Churn, Signals: map[string]SignalSummary{}}
 
 	byNode := map[string][]collector.Sample{}
 	for _, s := range samples {
-		if s.Time.Before(start) || s.Time.After(end) {
+		if s.Time.Before(w.Start) || s.Time.After(w.End) {
 			continue
 		}
 		byNode[s.Node] = append(byNode[s.Node], s)
@@ -136,17 +173,25 @@ func Analyze(samples []collector.Sample, start, end time.Time, th Thresholds) Re
 		result.Findings = append(result.Findings, Finding{Check: CheckNoData, Message: "no agent samples in the window"})
 	}
 
-	trendStart := start.Add(th.WarmUp.Duration)
+	trendStart := w.Start.Add(th.WarmUp.Duration)
+	var withoutTrend []string
 	for _, node := range slices.Sorted(maps.Keys(byNode)) {
 		nodeSamples := byNode[node]
 		sort.Slice(nodeSamples, func(i, j int) bool { return nodeSamples[i].Time.Before(nodeSamples[j].Time) })
-		result.checkNode(node, nodeSamples, trendStart, th)
+		if result.checkNode(node, nodeSamples, trendStart, th) {
+			result.NodesWithTrend++
+		} else {
+			withoutTrend = append(withoutTrend, node)
+		}
 	}
+	result.checkCoverage(w, withoutTrend)
 
 	switch {
 	case len(result.Findings) == 0:
 		result.Verdict = VerdictPass
-	case th.RecordOnly:
+	case th.RecordOnly && !result.Incomplete():
+		// record-only covers uncalibrated leak limits. An incomplete window
+		// says nothing about the build, so it fails either way.
 		result.Verdict = VerdictRecordOnly
 	default:
 		result.Verdict = VerdictFail
@@ -154,7 +199,37 @@ func Analyze(samples []collector.Sample, start, end time.Time, th Thresholds) Re
 	return result
 }
 
-func (r *Result) checkNode(node string, samples []collector.Sample, trendStart time.Time, th Thresholds) {
+// checkCoverage fails a window that doesn't have the data a verdict needs:
+// every expected agent with trend data, and churn that actually ran.
+func (r *Result) checkCoverage(w Window, withoutTrend []string) {
+	switch {
+	case w.ExpectedNodes <= 0:
+		r.Findings = append(r.Findings, Finding{Check: CheckMissingNodes, Value: float64(r.NodesWithTrend),
+			Message: "the expected number of agents is unknown, so the window can't show every agent was checked"})
+	case r.NodesWithTrend < w.ExpectedNodes:
+		msg := fmt.Sprintf("only %d of %d agents had enough data for the trend checks", r.NodesWithTrend, w.ExpectedNodes)
+		if never := w.ExpectedNodes - r.Nodes; never > 0 {
+			msg += fmt.Sprintf("; %d were never sampled", never)
+		}
+		if len(withoutTrend) > 0 {
+			msg += fmt.Sprintf("; too little data from %v", withoutTrend)
+		}
+		r.Findings = append(r.Findings, Finding{Check: CheckMissingNodes, Value: float64(r.NodesWithTrend), Limit: float64(w.ExpectedNodes), Message: msg})
+	}
+	if c := w.Churn; c != nil {
+		switch {
+		case c.Created == 0:
+			r.Findings = append(r.Findings, Finding{Check: CheckChurnInactive, Message: "no churn pods were created during the window"})
+		case c.Ready == 0:
+			r.Findings = append(r.Findings, Finding{Check: CheckChurnInactive, Value: float64(c.Created),
+				Message: fmt.Sprintf("%d churn pods were created but none became Ready", c.Created)})
+		}
+	}
+}
+
+// checkNode checks one node's samples and reports whether the node had enough
+// data for the trend checks.
+func (r *Result) checkNode(node string, samples []collector.Sample, trendStart time.Time, th Thresholds) bool {
 	add := func(f Finding) {
 		f.Node = node
 		r.Findings = append(r.Findings, f)
@@ -205,7 +280,7 @@ func (r *Result) checkNode(node string, samples []collector.Sample, trendStart t
 	}
 	if span := spanOf(trend); span < th.MinTrendWindow.Duration {
 		r.Notes = append(r.Notes, fmt.Sprintf("%s: skipped trend checks, only %s of post-warm-up data (need %s)", node, span.Round(time.Second), th.MinTrendWindow.Duration))
-		return
+		return false
 	}
 
 	for _, signal := range slices.Sorted(maps.Keys(th.SlopePerHour)) {
@@ -243,6 +318,7 @@ func (r *Result) checkNode(node string, samples []collector.Sample, trendStart t
 				Message: fmt.Sprintf("%s median grew by %.0f (%.0f to %.0f), over %s", signal, growth, first, last, limit.String())})
 		}
 	}
+	return true
 }
 
 func (r *Result) summarize(signal string, update func(*SignalSummary)) {

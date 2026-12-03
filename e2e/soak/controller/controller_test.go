@@ -93,10 +93,16 @@ func (f *fakeSampler) Collect(context.Context) ([]collector.Sample, error) {
 }
 
 type fakeMetrics struct {
-	samples    int
-	churn      []churn.Stats
-	results    []analysis.Result
-	heartbeats int
+	samples      int
+	churn        []churn.Stats
+	results      []analysis.Result
+	heartbeats   int
+	sampleErrors []int
+}
+
+func (m *fakeMetrics) PublishSampleErrors(_ context.Context, failed int, _ time.Time) error {
+	m.sampleErrors = append(m.sampleErrors, failed)
+	return nil
 }
 
 func (m *fakeMetrics) PublishSamples(_ context.Context, s []collector.Sample) error {
@@ -120,8 +126,14 @@ func (m *fakeMetrics) PublishHeartbeat(context.Context, time.Time) error {
 }
 
 type fakeRollout struct {
-	done      bool
-	lastImage string
+	done       bool
+	lastImage  string
+	desired    int
+	desiredErr error
+}
+
+func (r *fakeRollout) DesiredAgents(context.Context) (int, error) {
+	return r.desired, r.desiredErr
 }
 
 func (r *fakeRollout) RolledOut(_ context.Context, imageURI string) (bool, string, error) {
@@ -132,9 +144,20 @@ func (r *fakeRollout) RolledOut(_ context.Context, imageURI string) (bool, strin
 	return false, "1 of 11 agent pods updated", nil
 }
 
-type fakeChurn struct{ stats churn.Stats }
+// fakeChurn is cumulative like the real churner: each Stats call reports
+// more pods created and Ready, unless stalled.
+type fakeChurn struct {
+	stats   churn.Stats
+	stalled bool
+}
 
-func (f fakeChurn) Stats() churn.Stats { return f.stats }
+func (f *fakeChurn) Stats() churn.Stats {
+	if !f.stalled {
+		f.stats.Created += 120
+		f.stats.Ready += 118
+	}
+	return f.stats
+}
 
 func flat(time.Duration) map[string]float64 {
 	return map[string]float64{
@@ -157,6 +180,7 @@ type harness struct {
 	sampler *fakeSampler
 	metrics *fakeMetrics
 	rollout *fakeRollout
+	churn   *fakeChurn
 	now     time.Time
 }
 
@@ -166,7 +190,7 @@ func newHarness(t *testing.T, recordOnly bool) *harness {
 	require.NoError(t, err)
 	th.RecordOnly = recordOnly
 	h := &harness{
-		t: t, store: newFakeStore(), metrics: &fakeMetrics{}, rollout: &fakeRollout{},
+		t: t, store: newFakeStore(), metrics: &fakeMetrics{}, rollout: &fakeRollout{desired: 2}, churn: &fakeChurn{},
 		now: time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC),
 	}
 	h.sampler = &fakeSampler{now: func() time.Time { return h.now }, nodes: []string{"node-a", "node-b"}, fn: flat, start: h.now}
@@ -176,7 +200,7 @@ func newHarness(t *testing.T, recordOnly bool) *harness {
 		Window:           DefaultWindow,
 		RolloutTimeout:   DefaultRolloutTimeout,
 		Thresholds:       th,
-	}, h.store, h.sampler, h.metrics, h.rollout, fakeChurn{churn.Stats{Created: 120}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}, h.store, h.sampler, h.metrics, h.rollout, h.churn, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	h.c.now = func() time.Time { return h.now }
 	return h
 }
@@ -353,4 +377,131 @@ func TestHeartbeatContinuesWhenSamplingFails(t *testing.T) {
 	h.advance(3 * time.Minute)
 	assert.Equal(t, 3, h.metrics.heartbeats)
 	assert.Zero(t, h.metrics.samples)
+}
+
+// runRelease runs a full window for req on a flat build.
+func (h *harness) runRelease(req Request) ReleaseResult {
+	h.t.Helper()
+	h.rollout.done = true
+	h.store.request(h.t, req)
+	h.advance(time.Minute + DefaultWindow)
+	return h.store.result(h.t)
+}
+
+func TestIncompleteWindowFailsRelease(t *testing.T) {
+	cases := map[string]struct {
+		setup func(h *harness)
+		check analysis.Check
+	}{
+		"an agent is never sampled": {
+			setup: func(h *harness) { h.rollout.desired = 3 },
+			check: analysis.CheckMissingNodes,
+		},
+		"the expected agent count is unknown": {
+			setup: func(h *harness) { h.rollout.desiredErr = errors.New("daemonset not found") },
+			check: analysis.CheckMissingNodes,
+		},
+		"churn stalls": {
+			setup: func(h *harness) { h.churn.stalled = true },
+			check: analysis.CheckChurnInactive,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, true)
+			tc.setup(h)
+			require.NoError(t, h.c.Start(context.Background()))
+			r := h.runRelease(Request{ReleaseID: "evt-1", ImageURI: image})
+			assert.Equal(t, StatusComplete, r.Status)
+			assert.Equal(t, analysis.VerdictFail, r.Verdict, "an incomplete window fails even in record-only mode")
+			assert.False(t, r.Passed())
+			assert.True(t, r.Analysis.Has(tc.check), "findings: %+v", r.Analysis.Findings)
+		})
+	}
+}
+
+func TestWindowChurnIsCountedFromWindowStart(t *testing.T) {
+	h := newHarness(t, false)
+	require.NoError(t, h.c.Start(context.Background()))
+	h.advance(time.Hour)
+	// churn stops: the totals so far are large, but the next window has none.
+	h.churn.stalled = true
+	r := h.runRelease(Request{ReleaseID: "evt-1", ImageURI: image})
+	assert.True(t, r.Analysis.Has(analysis.CheckChurnInactive))
+	require.NotNil(t, r.Analysis.Churn)
+	assert.Zero(t, r.Analysis.Churn.Created)
+}
+
+func TestCollectPublishesSampleErrors(t *testing.T) {
+	h := newHarness(t, false)
+	require.NoError(t, h.c.Start(context.Background()))
+
+	h.c.Collect(context.Background())
+	h.sampler.err = collector.Errors{errors.New("node-c: timeout"), errors.New("node-d: refused")}
+	h.c.Collect(context.Background())
+	h.sampler.err = errors.New("listing agent pods: forbidden")
+	h.c.Collect(context.Background())
+
+	assert.Equal(t, []int{0, 2, 1}, h.metrics.sampleErrors)
+	assert.Equal(t, 3*2, h.metrics.samples, "samples from the agents that answered are still kept")
+	assert.Len(t, h.c.samples, 3*2)
+}
+
+func TestReusedReleaseIDWithNewImageGetsItsOwnWindow(t *testing.T) {
+	h := newHarness(t, false)
+	require.NoError(t, h.c.Start(context.Background()))
+	first := h.runRelease(Request{ReleaseID: "evt-1", ImageURI: image})
+	require.Equal(t, StatusComplete, first.Status)
+
+	other := image + "-rc2"
+	h.store.request(t, Request{ReleaseID: "evt-1", ImageURI: other})
+	h.advance(time.Minute)
+	r := h.store.result(t)
+	assert.Equal(t, StatusEvaluating, r.Status)
+	assert.Equal(t, other, r.ImageURI)
+}
+
+func TestRestartRerunsReleaseWhenRequestChanged(t *testing.T) {
+	h := newHarness(t, false)
+	prev, err := json.Marshal(ReleaseResult{Request: Request{ReleaseID: "evt-1", ImageURI: image}, Status: StatusComplete, Verdict: analysis.VerdictPass})
+	require.NoError(t, err)
+	h.store.values[resultParam] = string(prev)
+	h.store.request(t, Request{ReleaseID: "evt-1", ImageURI: image + "-rc2"})
+
+	require.NoError(t, h.c.Start(context.Background()))
+	assert.Equal(t, StatusRollingOut, h.store.result(t).Status)
+}
+
+func TestWriteResultTrimsFindings(t *testing.T) {
+	h := newHarness(t, false)
+	findings := make([]analysis.Finding, maxStoredFindings+5)
+	for i := range findings {
+		findings[i] = analysis.Finding{Node: "node-a", Check: analysis.CheckSlope, Message: "growing"}
+	}
+	result := &ReleaseResult{Request: Request{ReleaseID: "evt-1"}, Status: StatusComplete, Analysis: &analysis.Result{Findings: findings}}
+	h.c.writeResult(context.Background(), result, h.now)
+
+	stored := h.store.result(t)
+	assert.Len(t, stored.Analysis.Findings, maxStoredFindings)
+	assert.Contains(t, stored.Analysis.Notes, "5 more findings omitted; see the soak controller logs")
+	assert.Len(t, result.Analysis.Findings, maxStoredFindings+5, "the in-memory result keeps every finding")
+}
+
+func TestFailedResultWriteDoesNotStopTheController(t *testing.T) {
+	h := newHarness(t, false)
+	h.store.putErr = errors.New("throttled")
+	h.rollout.done = true
+	h.store.request(t, Request{ReleaseID: "evt-1"})
+	require.NoError(t, h.c.Start(context.Background()))
+	h.advance(time.Minute + DefaultWindow)
+
+	_, written := h.store.values[resultParam]
+	assert.False(t, written, "a missing result blocks the pipeline rather than passing it")
+	require.Len(t, h.metrics.results, 1, "the window still finishes and publishes")
+	assert.Equal(t, int((time.Minute+DefaultWindow)/time.Minute), h.metrics.heartbeats, "ticks keep running")
+
+	h.store.putErr = nil
+	h.store.request(t, Request{ReleaseID: "evt-2"})
+	h.advance(time.Minute)
+	assert.Equal(t, "evt-2", h.store.result(t).ReleaseID, "later writes recover")
 }

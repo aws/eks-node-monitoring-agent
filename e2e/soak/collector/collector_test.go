@@ -27,6 +27,9 @@ go_memstats_heap_inuse_bytes 1.6e+07
 # HELP go_memstats_sys_bytes Number of bytes obtained from system.
 # TYPE go_memstats_sys_bytes gauge
 go_memstats_sys_bytes 3.4e+07
+# HELP go_threads Number of OS threads created.
+# TYPE go_threads gauge
+go_threads 12
 # HELP process_open_fds Number of open file descriptors.
 # TYPE process_open_fds gauge
 process_open_fds 23
@@ -54,9 +57,16 @@ type fakeFetcher struct {
 	agent    map[string]string
 	cadvisor map[string]string
 	err      error
+	// hang lists agent pods whose endpoint accepts the request and never
+	// answers.
+	hang map[string]bool
 }
 
-func (f fakeFetcher) AgentMetrics(_ context.Context, pod *corev1.Pod, port int) ([]byte, error) {
+func (f fakeFetcher) AgentMetrics(ctx context.Context, pod *corev1.Pod, port int) ([]byte, error) {
+	if f.hang[pod.Name] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -121,6 +131,7 @@ func TestCollect(t *testing.T) {
 		ContainerRSS: 2.5e7,
 		Goroutines:   87,
 		OpenFDs:      23,
+		Threads:      12,
 		Restarts:     2,
 		OOMKilled:    1,
 	}, s.Values)
@@ -150,4 +161,31 @@ func TestCollectFetchError(t *testing.T) {
 	samples, err := New(client, fakeFetcher{err: errors.New("proxy refused")}, DefaultConfig()).Collect(context.Background())
 	assert.ErrorContains(t, err, "proxy refused")
 	assert.Empty(t, samples)
+}
+
+func TestCollectTimesOutHungAgent(t *testing.T) {
+	client := fake.NewClientset(
+		agentPod("nma-a", "node-a", 0, ""),
+		agentPod("nma-hung", "node-b", 0, ""),
+		node("node-a", workload.SoakPool),
+		node("node-b", workload.SoakPool),
+	)
+	fetcher := fakeFetcher{
+		agent:    map[string]string{"nma-a": agentMetricsText},
+		cadvisor: map[string]string{"node-a": cadvisorText},
+		hang:     map[string]bool{"nma-hung": true},
+	}
+	cfg := DefaultConfig()
+	cfg.SampleTimeout = 50 * time.Millisecond
+	start := time.Now()
+	samples, err := New(client, fetcher, cfg).Collect(context.Background())
+	assert.Less(t, time.Since(start), 5*time.Second, "a hung agent must not block the collector")
+
+	var errs Errors
+	require.ErrorAs(t, err, &errs)
+	require.Len(t, errs, 1, "the hung agent is one sampling error")
+	assert.ErrorContains(t, errs[0], "nma-hung")
+	assert.ErrorIs(t, errs[0], context.DeadlineExceeded)
+	require.Len(t, samples, 1, "the other agents are still sampled")
+	assert.Equal(t, "nma-a", samples[0].Pod)
 }

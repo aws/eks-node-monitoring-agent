@@ -41,6 +41,7 @@ func healthy(h float64, i int) map[string]float64 {
 		collector.ContainerRSS: 24*mi + 2*mi*saw,
 		collector.Goroutines:   100 + float64(i%5),
 		collector.OpenFDs:      30 + float64(i%3),
+		collector.Threads:      14 + float64(i%2),
 		collector.Restarts:     0,
 		collector.OOMKilled:    0,
 	}
@@ -68,9 +69,15 @@ func with(base func(float64, int) map[string]float64, mutate func(h float64, i i
 	}
 }
 
+// analyze checks samples over [windowStart, windowStart+duration], expecting
+// every node that appears in them.
 func analyze(t *testing.T, samples []collector.Sample, duration time.Duration, th Thresholds) Result {
 	t.Helper()
-	return Analyze(samples, windowStart, windowStart.Add(duration), th)
+	nodes := map[string]bool{}
+	for _, s := range samples {
+		nodes[s.Node] = true
+	}
+	return Analyze(samples, Window{Start: windowStart, End: windowStart.Add(duration), ExpectedNodes: len(nodes)}, th)
 }
 
 func checks(r Result) []Check {
@@ -151,6 +158,8 @@ func TestLeaksAreCaught(t *testing.T) {
 		"working set": {collector.WorkingSet, func(h float64) float64 { return 8 * mi * h }, trend},
 		"goroutines":  {collector.Goroutines, func(h float64) float64 { return 20 * h }, []Check{CheckCountGrowth}},
 		"open FDs":    {collector.OpenFDs, func(h float64) float64 { return math.Floor(10 * h) }, []Check{CheckCountGrowth}},
+		// threads leaked by blocking syscalls or cgo while goroutines stay flat.
+		"OS threads": {collector.Threads, func(h float64) float64 { return math.Floor(5 * h) }, []Check{CheckCountGrowth}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := analyze(t, sixHours(with(healthy, func(h float64, _ int, v map[string]float64) {
@@ -181,6 +190,7 @@ func TestSpikesFailPeak(t *testing.T) {
 	}{
 		"working set mid-window":    {collector.WorkingSet, 300, 170 * mi},
 		"goroutines during warm-up": {collector.Goroutines, 5, 900},
+		"OS threads":                {collector.Threads, 400, 150},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := analyze(t, sixHours(with(healthy, func(_ float64, i int, v map[string]float64) {
@@ -254,22 +264,55 @@ func TestRestartsFail(t *testing.T) {
 }
 
 func TestNoDataFails(t *testing.T) {
-	r := analyze(t, nil, 6*time.Hour, enforcing(t))
+	w := Window{Start: windowStart, End: windowStart.Add(6 * time.Hour), ExpectedNodes: 1}
+	r := Analyze(nil, w, enforcing(t))
 	assert.Equal(t, VerdictFail, r.Verdict, "a window with no samples must never pass")
-	assert.Equal(t, []Check{CheckNoData}, checks(r))
+	assert.ElementsMatch(t, []Check{CheckNoData, CheckMissingNodes}, checks(r))
 
 	outside := series("node-a", time.Hour, healthy)
-	r = Analyze(outside, windowStart.Add(2*time.Hour), windowStart.Add(8*time.Hour), enforcing(t))
-	assert.Equal(t, []Check{CheckNoData}, checks(r), "samples outside the window are ignored")
+	r = Analyze(outside, Window{Start: windowStart.Add(2 * time.Hour), End: windowStart.Add(8 * time.Hour), ExpectedNodes: 1}, enforcing(t))
+	assert.ElementsMatch(t, []Check{CheckNoData, CheckMissingNodes}, checks(r), "samples outside the window are ignored")
 }
 
-func TestShortWindowSkipsTrendsButChecksPeaks(t *testing.T) {
+// A window must show every expected agent with trend data, and churn that
+// ran, before its verdict can pass.
+func TestIncompleteWindowsFail(t *testing.T) {
+	twoNodes := append(sixHours(healthy), series("node-b", 6*time.Hour, healthy)...)
+	shortB := append(sixHours(healthy), series("node-b", 90*time.Minute, healthy)...)
+	active := &ChurnActivity{Created: 18000, Ready: 17000}
+	for name, tc := range map[string]struct {
+		samples  []collector.Sample
+		expected int
+		churn    *ChurnActivity
+		want     []Check
+	}{
+		"complete":                        {twoNodes, 2, active, nil},
+		"node never sampled":              {sixHours(healthy), 2, active, []Check{CheckMissingNodes}},
+		"node with too little trend data": {shortB, 2, active, []Check{CheckMissingNodes}},
+		"expected count unknown":          {twoNodes, 0, active, []Check{CheckMissingNodes}},
+		"no churn pods created":           {twoNodes, 2, &ChurnActivity{}, []Check{CheckChurnInactive}},
+		"no churn pod became Ready":       {twoNodes, 2, &ChurnActivity{Created: 18000}, []Check{CheckChurnInactive}},
+		"churn not measured":              {twoNodes, 2, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := Analyze(tc.samples, Window{Start: windowStart, End: windowStart.Add(6 * time.Hour), ExpectedNodes: tc.expected, Churn: tc.churn}, enforcing(t))
+			assert.ElementsMatch(t, tc.want, checks(r), "findings: %+v", r.Findings)
+			if tc.want == nil {
+				assert.Equal(t, VerdictPass, r.Verdict)
+			} else {
+				assert.Equal(t, VerdictFail, r.Verdict)
+			}
+		})
+	}
+}
+
+func TestShortWindowSkipsTrendsButChecksPeaksAndFails(t *testing.T) {
 	leak := with(healthy, func(h float64, _ int, v map[string]float64) {
 		v[collector.HeapInuse] += 10 * mi * h
 		v[collector.OpenFDs] = 250
 	})
 	r := analyze(t, series("node-a", 90*time.Minute, leak), 90*time.Minute, enforcing(t))
-	assert.Equal(t, []Check{CheckPeak}, checks(r))
+	assert.ElementsMatch(t, []Check{CheckPeak, CheckMissingNodes}, checks(r), "a node without trend data fails the window")
 	require.Len(t, r.Notes, 1)
 	assert.Contains(t, r.Notes[0], "skipped trend checks")
 }
@@ -283,6 +326,14 @@ func TestRecordOnly(t *testing.T) {
 	r := analyze(t, series("node-a", 6*time.Hour, leak), 6*time.Hour, th)
 	assert.Equal(t, VerdictRecordOnly, r.Verdict)
 	assert.NotEmpty(t, r.Findings, "record-only still reports what would have failed")
+}
+
+func TestRecordOnlyStillFailsIncompleteWindows(t *testing.T) {
+	th := enforcing(t)
+	th.RecordOnly = true
+	r := Analyze(series("node-a", 6*time.Hour, healthy), Window{Start: windowStart, End: windowStart.Add(6 * time.Hour), ExpectedNodes: 2}, th)
+	assert.True(t, r.Incomplete())
+	assert.Equal(t, VerdictFail, r.Verdict, "missing data isn't a calibration question")
 }
 
 func TestDefaultThresholdsStartRecordOnly(t *testing.T) {
@@ -303,7 +354,7 @@ func TestDefaultThresholdsStartRecordOnly(t *testing.T) {
 // sampled but deliberately not gated (see thresholds.yaml).
 var gatedSignals = []string{
 	collector.HeapInuse, collector.HeapAlloc, collector.RuntimeSys, collector.ContainerRSS,
-	collector.WorkingSet, collector.Goroutines, collector.OpenFDs,
+	collector.WorkingSet, collector.Goroutines, collector.OpenFDs, collector.Threads,
 }
 
 // Memory thresholds must leave headroom under the agent's memory limit, so a
