@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/cache"
@@ -385,7 +388,7 @@ func TestNetworkingPeriodic(t *testing.T) {
 			obs: observer.BaseObserver{},
 			res: make(chan monitor.Condition, len(statLimiterConstructors)),
 		}
-		handler := ethtoolTickHandler(mockManager, fakeReader)
+		handler := ethtoolTickHandler(mockManager, logr.Discard(), fakeReader)
 
 		require.NoError(t, handler(time.Now())) // tick 1: establishes baseline
 		require.NoError(t, handler(time.Now())) // tick 2: should detect spike
@@ -445,6 +448,203 @@ func TestNetworkingPeriodic(t *testing.T) {
 		now = now.Add(ethtoolWarningReNotifyInterval)
 		spike("ens5")
 		assert.Equal(t, []string{"BandwidthInExceeded"}, drain(), "spike after the re-notify interval should be reported")
+	})
+
+	// newENAResetMonitor returns an ethtoolMonitor whose interfaces are all
+	// bound to the ena driver, with stats read from the ens5 fixture.
+	newENAResetMonitor := func(t *testing.T, mgr monitor.Manager) (*ethtoolMonitor, map[string]int, *time.Time) {
+		ethtoolBytes, err := os.ReadFile("testdata/ethtool-ens5.txt")
+		require.NoError(t, err)
+		stats, err := parseEthtool(ethtoolBytes)
+		require.NoError(t, err)
+		m := makeEthtoolMonitor(mgr)
+		m.interfaceDriver = func(string) (string, error) { return enaDriverName, nil }
+		now := time.Now()
+		m.now = func() time.Time { return now }
+		return m, stats, &now
+	}
+	drainConditions := func(mgr *mockManager) []monitor.Condition {
+		var got []monitor.Condition
+		for len(mgr.res) > 0 {
+			got = append(got, <-mgr.res)
+		}
+		return got
+	}
+
+	// a reset for lost tx completions, as in amzn-drivers#134, increments
+	// total_resets and missing_tx_cmpl but not tx_timeout or wd_expired.
+	t.Run("ENAResetReportsLostTxCompletionReset", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, stats, _ := newENAResetMonitor(t, mgr)
+		require.NoError(t, m.checkENAResets("ens5", stats)) // baseline
+
+		stats["total_resets"]++
+		stats["missing_tx_cmpl"]++
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1, "a reset for any reason should be reported")
+		assert.Equal(t, "ENADriverReset", got[0].Reason)
+		assert.Contains(t, got[0].Message, "total_resets increased from 0 to 1")
+		assert.Contains(t, got[0].Message, "missing_tx_cmpl increased from 0 to 1", "the report should name the reset reason")
+		assert.NotContains(t, got[0].Message, "tx_timeout")
+		assert.NotContains(t, got[0].Message, "wd_expired")
+	})
+
+	// the upstream kernel ena driver has no total_resets or reason counters.
+	t.Run("ENAResetReportsResetsOnUpstreamDriver", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, _, _ := newENAResetMonitor(t, mgr)
+		stats := map[string]int{"tx_timeout": 0, "wd_expired": 0, "reset_fail": 0, "interface_up": 1}
+		require.NoError(t, m.checkENAResets("eth0", stats)) // baseline
+
+		stats["wd_expired"]++
+		require.NoError(t, m.checkENAResets("eth0", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0].Message, "wd_expired increased from 0 to 1")
+	})
+
+	t.Run("ENAResetReportsCounterIncreases", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, stats, _ := newENAResetMonitor(t, mgr)
+
+		// counters already non-zero when the agent starts are not reported.
+		stats["wd_expired"] = 5
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		assert.Empty(t, drainConditions(mgr), "the first reading should only be recorded")
+
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		assert.Empty(t, drainConditions(mgr), "unchanged counters should not be reported")
+
+		stats["wd_expired"] = 6
+		stats["tx_timeout"] = 1
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1, "one event should cover every counter that increased")
+		assert.Equal(t, "ENADriverReset", got[0].Reason)
+		assert.Equal(t, monitor.SeverityWarning, got[0].Severity)
+		assert.Contains(t, got[0].Message, "tx_timeout increased from 0 to 1")
+		assert.Contains(t, got[0].Message, "wd_expired increased from 5 to 6")
+	})
+
+	t.Run("ENAResetDefersResetsHeldBackByReNotifyInterval", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, stats, now := newENAResetMonitor(t, mgr)
+
+		require.NoError(t, m.checkENAResets("ens5", stats)) // baseline
+		stats["tx_timeout"] = 1
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		require.Len(t, drainConditions(mgr), 1)
+
+		*now = now.Add(interfaceMonitorPeriod)
+		stats["reset_fail"] = 1
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		assert.Empty(t, drainConditions(mgr), "a reset within the re-notify interval should be held back")
+
+		*now = now.Add(ethtoolWarningReNotifyInterval)
+		stats["reset_fail"] = 2
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1, "a reset after the re-notify interval should be reported")
+		assert.Contains(t, got[0].Message, "reset_fail increased from 0 to 2", "held-back resets should be included, not dropped")
+		assert.NotContains(t, got[0].Message, "tx_timeout", "already reported increases should not be repeated")
+	})
+
+	t.Run("ENAResetRetriesAfterFailedNotify", func(t *testing.T) {
+		failing := &failingNotifyManager{}
+		m, stats, _ := newENAResetMonitor(t, failing)
+		require.NoError(t, m.checkENAResets("ens5", stats)) // baseline
+		stats["wd_expired"] = 1
+		require.Error(t, m.checkENAResets("ens5", stats))
+
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
+		m.manager = mgr
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1, "a failed Notify should be retried on the next check")
+		assert.Contains(t, got[0].Message, "wd_expired increased from 0 to 1")
+	})
+
+	t.Run("ENAResetTreatsCounterDecreaseAsNewBaseline", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, stats, _ := newENAResetMonitor(t, mgr)
+		stats["tx_timeout"] = 7
+		require.NoError(t, m.checkENAResets("ens5", stats)) // baseline
+		stats["tx_timeout"] = 0                             // driver reloaded
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		assert.Empty(t, drainConditions(mgr), "a counter going down should not be reported")
+		stats["tx_timeout"] = 1
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0].Message, "tx_timeout increased from 0 to 1")
+	})
+
+	t.Run("ENAResetIsNotHeldBackByAllowanceWarnings", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 10)}
+		m, stats, _ := newENAResetMonitor(t, mgr)
+		require.NoError(t, m.handleEthtool(func() (map[string]map[string]int, error) {
+			return map[string]map[string]int{"ens5": stats}, nil
+		})) // baseline
+
+		stats[BandwidthInExceeded] += 100000
+		require.NoError(t, m.checkEthtool("ens5", stats))
+		require.Equal(t, "BandwidthInExceeded", (<-mgr.res).Reason)
+
+		stats["wd_expired"] = 1
+		require.NoError(t, m.checkENAResets("ens5", stats))
+		got := drainConditions(mgr)
+		require.Len(t, got, 1, "an allowance Warning should not hold back a reset")
+		assert.Equal(t, "ENADriverReset", got[0].Reason)
+	})
+
+	t.Run("ENAResetSkipsInterfacesNotBoundToENA", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
+		m, stats, _ := newENAResetMonitor(t, mgr)
+		m.interfaceDriver = func(string) (string, error) { return "mlx5_core", nil }
+		require.NoError(t, m.checkENAResets("eth1", stats))
+		stats["tx_timeout"] = 1
+		require.NoError(t, m.checkENAResets("eth1", stats))
+		assert.Empty(t, mgr.res)
+		assert.Empty(t, m.enaResetReported)
+	})
+
+	t.Run("ENAResetLogsUnexpectedlySkippedInterfacesOnce", func(t *testing.T) {
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
+		m, enaStats, _ := newENAResetMonitor(t, mgr)
+		var logged []string
+		m.log = funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+		drivers := map[string]struct {
+			driver string
+			err    error
+		}{
+			"lo":       {"", fs.ErrNotExist},
+			"eni1234":  {"", fs.ErrNotExist},
+			"ens5":     {"", fs.ErrNotExist},   // ENA stats, but no driver link: sysfs not readable
+			"ens6":     {"", fs.ErrPermission}, // read failed for another reason
+			"enp125s0": {"mlx5_core", nil},     // another NIC driver, without ENA stats
+		}
+		m.interfaceDriver = func(name string) (string, error) { return drivers[name].driver, drivers[name].err }
+		statsFor := map[string]map[string]int{
+			"lo":       {},
+			"eni1234":  {"peer_ifindex": 3},
+			"ens5":     enaStats,
+			"ens6":     {},
+			"enp125s0": {"rx_packets": 1},
+		}
+
+		for i := 0; i < 2; i++ {
+			for name, stats := range statsFor {
+				require.NoError(t, m.checkENAResets(name, stats))
+			}
+		}
+		require.Len(t, logged, 2, "only ens5 and ens6 should be logged, and only once each")
+		joined := strings.Join(logged, "\n")
+		assert.Contains(t, joined, `"interface"="ens5"`)
+		assert.Contains(t, joined, "reports ENA stats but is not bound to the ena driver")
+		assert.Contains(t, joined, `"interface"="ens6"`)
+		assert.Contains(t, joined, "failed to read the interface driver")
+		assert.Empty(t, mgr.res)
 	})
 
 	t.Run("EthtoolCheckJoinsAllNotifyErrors", func(t *testing.T) {
@@ -732,6 +932,35 @@ func TestNetworkingPeriodic(t *testing.T) {
 			assert.Equal(t, monitor.SeverityWarning, monitorResult.Severity)
 		}
 	})
+}
+
+func TestSysfsInterfaceDriver(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(config.HOST_ROOT_ENV, root)
+
+	// lay out sysfs as the kernel does: the interface's device link points at
+	// the PCI device, whose driver link points at the bound driver.
+	pciDevice := filepath.Join(root, "sys/devices/pci0000:00/0000:00:05.0")
+	driverDir := filepath.Join(root, "sys/bus/pci/drivers/ena")
+	netDir := filepath.Join(root, "sys/class/net")
+	for _, dir := range []string{pciDevice, driverDir, netDir} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	require.NoError(t, os.Symlink(driverDir, filepath.Join(pciDevice, "driver")))
+	ens5 := filepath.Join(netDir, "ens5")
+	require.NoError(t, os.MkdirAll(ens5, 0o755))
+	require.NoError(t, os.Symlink(pciDevice, filepath.Join(ens5, "device")))
+	// a virtual interface such as lo has no device link.
+	require.NoError(t, os.MkdirAll(filepath.Join(netDir, "lo"), 0o755))
+
+	driver, err := sysfsInterfaceDriver("ens5")
+	require.NoError(t, err)
+	assert.Equal(t, enaDriverName, driver, "the driver should be read under the host root")
+	for _, name := range []string{"lo", "missing0"} {
+		driver, err := sysfsInterfaceDriver(name)
+		assert.Empty(t, driver, "%s has no driver", name)
+		assert.True(t, os.IsNotExist(err), "%s should report a missing driver link, got %v", name, err)
+	}
 }
 
 func TestHandleMACAddressPolicy(t *testing.T) {
