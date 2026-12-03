@@ -232,17 +232,22 @@ func (manager *Manager) scrape(ctx context.Context, collector scrape.Collector) 
 }
 
 // BuildCollectors returns a collector for each target, and how long to wait for them each interval.
-// A target without an endpoint is NMA itself, which has no collector yet.
-func BuildCollectors(cfg *config.Config, logger logr.Logger) ([]scrape.Collector, time.Duration) {
+// A target without an endpoint is NMA itself, whose metrics are read from
+// gatherer, the registry it registers them with, rather than over HTTP.
+func BuildCollectors(cfg *config.Config, logger logr.Logger, gatherer prometheus.Gatherer) ([]scrape.Collector, time.Duration) {
 	var out []scrape.Collector
 	var wait time.Duration
 	for _, target := range cfg.Targets {
+		settings := cfg.Resolve(target)
 		if target.Endpoint == nil {
-			// TODO: collect NMA's own metrics from its Prometheus registry, including a new metric for
-			// fatal conditions.
+			out = append(out, scrape.NewRegistryCollector(scrape.RegistryConfig{
+				Scope:    target.Component,
+				Metrics:  resolveMetrics(target.Metrics, settings.MaxSeries),
+				Gatherer: gatherer,
+				Logger:   logger,
+			}))
 			continue
 		}
-		settings := cfg.Resolve(target)
 		var identity string
 		if target.Identity != nil {
 			identity = target.Identity.RequireMetric

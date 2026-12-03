@@ -47,6 +47,8 @@ func TestAddonExample(t *testing.T) {
 	c := load(t, "testdata/addon.yaml")
 	assert.True(t, c.IsEnabled())
 	assert.Equal(t, config.ExpectedOnceSeen, c.TargetDefaults.Expected)
+	require.Len(t, c.Targets, 2)
+	assert.Nil(t, c.Targets[1].Endpoint, "the agent's own target is read in process")
 }
 
 func TestNoTelemetryBlock(t *testing.T) {

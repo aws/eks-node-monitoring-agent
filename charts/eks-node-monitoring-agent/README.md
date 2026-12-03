@@ -142,7 +142,7 @@ The following table lists the configurable parameters for this chart and their d
 | nodeAgent.telemetry.notReporting.afterFailedIntervals | int | `2` | How many failed scrapes in a row it takes for a target to be reported as not reporting. |
 | nodeAgent.telemetry.report.interval | string | `"5m"` | How often the agent sends a telemetry report. |
 | nodeAgent.telemetry.targetDefaults.expected | string | `"onceSeen"` | Defaults to apply across all configured targets where the corresponding field is omitted. onceSeen: a target is not included in the report until it has been observed at least once. |
-| nodeAgent.telemetry.targets | list | see [`values.yaml`](./values.yaml) | Node-local agents to scrape and the metrics to send from each. |
+| nodeAgent.telemetry.targets | list | see [`values.yaml`](./values.yaml) | Node-local agents to scrape and the metrics to send from each. A target without an endpoint is the node-monitoring-agent itself, whose metrics are read in process. |
 | nodeAgent.tolerations | list | `[{"operator":"Exists"}]` | Deployment tolerations for the eks-node-monitoring-agent |
 | serviceAccount.annotations | object | `{}` | Annotations applied to the service account |
 | serviceAccount.create | bool | `true` | Specifies whether a service account should be created |

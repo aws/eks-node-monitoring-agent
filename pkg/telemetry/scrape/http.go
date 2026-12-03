@@ -8,9 +8,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -59,7 +57,6 @@ type HTTPConfig struct {
 // labels.
 type HTTPCollector struct {
 	cfg      HTTPConfig
-	allow    map[string]config.MetricSpec
 	url      string
 	client   *http.Client
 	failures int
@@ -68,8 +65,7 @@ type HTTPCollector struct {
 	// failure is logged when it changes rather than on every scrape.
 	lastFailure failure
 
-	mu        sync.Mutex
-	baselines *Baselines
+	collectorState
 }
 
 // NewHTTPCollector returns an HTTPCollector for cfg.
@@ -77,20 +73,16 @@ func NewHTTPCollector(cfg HTTPConfig) *HTTPCollector {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	allow := map[string]config.MetricSpec{}
-	for _, spec := range cfg.Metrics {
-		allow[spec.Name] = spec
-	}
-	return &HTTPCollector{
-		cfg:   cfg,
-		allow: allow,
-		url:   "http://" + net.JoinHostPort(cfg.Endpoint.Address, strconv.Itoa(cfg.Endpoint.Port)) + cfg.Path,
+	collector := &HTTPCollector{
+		cfg: cfg,
+		url: "http://" + net.JoinHostPort(cfg.Endpoint.Address, strconv.Itoa(cfg.Endpoint.Port)) + cfg.Path,
 		client: &http.Client{
 			Timeout:       cfg.Timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		baselines: NewBaselines(),
 	}
+	collector.collectorState.init(cfg.Metrics)
+	return collector
 }
 
 // Scope returns the target's component name.
@@ -108,30 +100,7 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 	}
 	collector.failures, collector.seen, collector.lastFailure = 0, true, failure{}
 
-	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope, Insights: parsed.Insights}}
-	counters := map[string][]Series{}
-	for name, series := range parsed.Series {
-		spec := collector.allow[name]
-		if spec.Type == config.MetricTypeCounter {
-			counters[name] = series
-			continue
-		}
-		// TODO: constrain to accepted config fields after adding config validation
-		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: spec.Unit, Gauges: gauges(series, spec)})
-	}
-	collector.mu.Lock()
-	deltas := collector.baselines.Observe(now, counters)
-	collector.mu.Unlock()
-	for name, sums := range sums(deltas, collector.allow) {
-		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: collector.allow[name].Unit, Sums: sums})
-	}
-	sort.Slice(res.Metrics, func(left, right int) bool { return res.Metrics[left].Name < res.Metrics[right].Name })
-	res.Advance = func() {
-		collector.mu.Lock()
-		defer collector.mu.Unlock()
-		collector.baselines.Advance()
-	}
-	return res
+	return collector.result(collector.cfg.Scope, parsed, now)
 }
 
 // failure is why a scrape failed: its not-reporting reason, the HTTP status if
@@ -189,10 +158,7 @@ func (collector *HTTPCollector) failed(failed failure) Result {
 		collector.cfg.Logger.Info("telemetry scrape failed", "status", failed.status, "component", collector.cfg.Scope, "url", collector.url, "reason", reason, "error", failed.cause.Error())
 		collector.lastFailure = failed
 	}
-	collector.mu.Lock()
-	collector.baselines.ScrapeFailed()
-	collector.mu.Unlock()
-	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope}, Failure: reason}
+	res := collector.failedResult(collector.cfg.Scope, reason)
 	if collector.cfg.OnceSeen && !collector.seen {
 		return res
 	}

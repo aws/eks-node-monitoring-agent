@@ -14,3 +14,8 @@ telemetry:
       metrics:
         - { name: awscni_assigned_ip_addresses, type: gauge, unit: "1" }
         - { name: eks_insight }
+    - component: node-monitoring-agent
+      metrics:
+        - { name: fatal_condition_gauge, type: gauge, unit: "1", labels: [type] }
+        - { name: problem_condition_count, type: counter, unit: "1", labels: [severity, reason] }
+        - { name: eks_insight }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -157,4 +158,48 @@ func TestResolveMetrics_CapsMaxSeriesAtTheAPILimit(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int{"small": 10, "huge": nodetelemetry.MaxPointsPerMetric, "default": config.DefaultMaxSeries}, got)
 	assert.Equal(t, nodetelemetry.MaxPointsPerMetric, resolveMetrics([]config.MetricSpec{{Name: "m"}}, 200)[0].MaxSeries, "a target default above the limit is capped too")
+}
+
+// TestBuildCollectors_InProcessTarget covers the wiring a config drives: a
+// target with an endpoint is scraped over HTTP, one without is read from the
+// agent's own registry, and only the latter's absence of a timeout keeps the
+// interval's wait from growing.
+func TestBuildCollectors_InProcessTarget(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "nma_test_gauge"})
+	registry.MustRegister(gauge)
+	gauge.Set(1)
+
+	endpoint := config.TargetEndpoint{Address: "127.0.0.1", Port: 61678}
+	cfg := &config.Config{Targets: []config.Target{
+		{Component: "ipamd", Endpoint: &endpoint, Metrics: []config.MetricSpec{{Name: "awscni_assigned_ip_addresses"}}},
+		{
+			Component: "node-monitoring-agent",
+			// no maxSeries: it must be resolved, or every series would be dropped
+			Metrics: []config.MetricSpec{{Name: "nma_test_gauge", Type: config.MetricTypeGauge}},
+		},
+	}}
+
+	collectors, _ := BuildCollectors(cfg, logr.Discard(), registry)
+	require.Len(t, collectors, 2, "both targets get a collector")
+
+	byScope := map[string]scrape.Collector{}
+	for _, collector := range collectors {
+		byScope[collector.Scope()] = collector
+	}
+	assert.IsType(t, &scrape.HTTPCollector{}, byScope["ipamd"],
+		"a target with an endpoint is scraped over HTTP")
+	require.IsType(t, &scrape.RegistryCollector{}, byScope["node-monitoring-agent"],
+		"a target without one is read in process")
+
+	res := byScope["node-monitoring-agent"].Scrape(context.Background())
+	require.Empty(t, res.Failure)
+	require.Len(t, res.Metrics, 1, "the in-process target reads the given gatherer")
+	assert.Equal(t, "nma_test_gauge", res.Metrics[0].Name)
+	assert.Len(t, res.Metrics[0].Gauges, 1, "a metric without maxSeries gets the target's default")
+
+	inProcessOnly := &config.Config{Targets: cfg.Targets[1:]}
+	_, inProcessWait := BuildCollectors(inProcessOnly, logr.Discard(), registry)
+	assert.Equal(t, time.Second, inProcessWait,
+		"the in-process target adds no timeout, so its wait is only the slack")
 }
