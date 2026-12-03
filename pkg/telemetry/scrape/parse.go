@@ -67,34 +67,49 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 			}
 			return Parsed{}, fmt.Errorf("decode exposition: %w", err)
 		}
-		name := metricFamily.GetName()
-		if name == identity && len(metricFamily.Metric) > 0 {
-			res.SawIdentity = true
+		res.add(&metricFamily, allow, identity)
+	}
+}
+
+// ParseFamilies is Parse for metric families that are already decoded: it keeps
+// only their allowlisted content.
+func ParseFamilies(families []*dto.MetricFamily, allow map[string]config.MetricSpec, identity string) Parsed {
+	res := Parsed{Series: map[string][]Series{}}
+	for _, metricFamily := range families {
+		res.add(metricFamily, allow, identity)
+	}
+	return res
+}
+
+// add keeps the allowlisted content of one metric family.
+func (res *Parsed) add(metricFamily *dto.MetricFamily, allow map[string]config.MetricSpec, identity string) {
+	name := metricFamily.GetName()
+	if name == identity && len(metricFamily.Metric) > 0 {
+		res.SawIdentity = true
+	}
+	spec, ok := allow[name]
+	switch {
+	case !ok:
+	case name == nodetelemetry.MetricEksInsight:
+		res.Insights = append(res.Insights, insights(metricFamily)...)
+	case name == nodetelemetry.MetricEksNotReporting:
+		// NMA reports a component's not-reporting status itself: reports of this
+		// from target agents are deliberately not handled.
+	default:
+		var series []Series
+		sent := map[string]bool{}
+		for _, metric := range metricFamily.Metric {
+			if metricValue, ok := value(metricFamily, metric); ok {
+				metricLabels := labels(metric)
+				sent[seriesKey("", kept(metricLabels, spec.Labels))] = true
+				series = append(series, Series{Labels: metricLabels, Value: metricValue})
+			}
 		}
-		spec, ok := allow[name]
-		switch {
-		case !ok:
-		case name == nodetelemetry.MetricEksInsight:
-			res.Insights = append(res.Insights, insights(&metricFamily)...)
-		case name == nodetelemetry.MetricEksNotReporting:
-			// NMA reports a component's not-reporting status itself: reports of this
-			// from target agents are deliberately not handled.
-		default:
-			var series []Series
-			sent := map[string]bool{}
-			for _, metric := range metricFamily.Metric {
-				if metricValue, ok := value(&metricFamily, metric); ok {
-					metricLabels := labels(metric)
-					sent[seriesKey("", kept(metricLabels, spec.Labels))] = true
-					series = append(series, Series{Labels: metricLabels, Value: metricValue})
-				}
-			}
-			// MaxSeries caps the series that are sent: source series that differ only
-			// in labels outside the allowlist are combined into one, so they count once.
-			// TODO: count metrics dropped for exceeding MaxSeries.
-			if len(series) > 0 && len(sent) <= spec.MaxSeries {
-				res.Series[name] = series
-			}
+		// MaxSeries caps the series that are sent: source series that differ only
+		// in labels outside the allowlist are combined into one, so they count once.
+		// TODO: count metrics dropped for exceeding MaxSeries.
+		if len(series) > 0 && len(sent) <= spec.MaxSeries {
+			res.Series[name] = series
 		}
 	}
 }

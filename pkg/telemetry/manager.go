@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/aws/eks-node-monitoring-agent/pkg/nodetelemetry"
 	"github.com/aws/eks-node-monitoring-agent/pkg/telemetry/config"
@@ -89,6 +90,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 
 // Start sends reports until ctx is done, starting at FirstReportTime.
 func (manager *Manager) Start(ctx context.Context) error {
+	// collectors log through the context they're scraped with
+	ctx = log.IntoContext(ctx, manager.cfg.Logger)
 	wallClock := manager.cfg.Clock
 	prev := wallClock.Now()
 	timer := wallClock.NewTimer(FirstReportTime(prev, manager.cfg.Interval, manager.cfg.Node.NodeName).Sub(prev))
@@ -232,14 +235,18 @@ func (manager *Manager) scrape(ctx context.Context, collector scrape.Collector) 
 }
 
 // BuildCollectors returns a collector for each target, and how long to wait for them each interval.
-// A target without an endpoint is NMA itself, which has no collector yet.
+// A target without an endpoint is NMA itself, whose metrics are read from the
+// registry it registers them with rather than over HTTP.
 func BuildCollectors(cfg *config.Config, logger logr.Logger) ([]scrape.Collector, time.Duration) {
 	var out []scrape.Collector
 	var wait time.Duration
 	for _, target := range cfg.Targets {
 		if target.Endpoint == nil {
-			// TODO: collect NMA's own metrics from its Prometheus registry, including a new metric for
-			// fatal conditions.
+			settings := cfg.Resolve(target)
+			out = append(out, scrape.NewRegistryCollector(scrape.RegistryConfig{
+				Scope:   target.Component,
+				Metrics: resolveMetrics(target.Metrics, settings.MaxSeries),
+			}))
 			continue
 		}
 		settings := cfg.Resolve(target)

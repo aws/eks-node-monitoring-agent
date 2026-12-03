@@ -158,3 +158,32 @@ func TestResolveMetrics_CapsMaxSeriesAtTheAPILimit(t *testing.T) {
 	assert.Equal(t, map[string]int{"small": 10, "huge": nodetelemetry.MaxPointsPerMetric, "default": config.DefaultMaxSeries}, got)
 	assert.Equal(t, nodetelemetry.MaxPointsPerMetric, resolveMetrics([]config.MetricSpec{{Name: "m"}}, 200)[0].MaxSeries, "a target default above the limit is capped too")
 }
+
+// TestBuildCollectors_InProcessTarget covers the wiring a config drives: a
+// target with an endpoint is scraped over HTTP, one without is read from the
+// agent's own registry, and only the latter's absence of a timeout keeps the
+// interval's wait from growing.
+func TestBuildCollectors_InProcessTarget(t *testing.T) {
+	endpoint := config.TargetEndpoint{Address: "127.0.0.1", Port: 61678}
+	cfg := &config.Config{Targets: []config.Target{
+		{Component: "ipamd", Endpoint: &endpoint, Metrics: []config.MetricSpec{{Name: "awscni_assigned_ip_addresses"}}},
+		{Component: "node-monitoring-agent", Metrics: []config.MetricSpec{{Name: "eks_insight"}}},
+	}}
+
+	collectors, wait := BuildCollectors(cfg, logr.Discard())
+	require.Len(t, collectors, 2, "both targets get a collector")
+
+	byScope := map[string]scrape.Collector{}
+	for _, collector := range collectors {
+		byScope[collector.Scope()] = collector
+	}
+	assert.IsType(t, &scrape.HTTPCollector{}, byScope["ipamd"],
+		"a target with an endpoint is scraped over HTTP")
+	assert.IsType(t, &scrape.RegistryCollector{}, byScope["node-monitoring-agent"],
+		"a target without one is read in process")
+
+	withoutInProcess := &config.Config{Targets: cfg.Targets[:1]}
+	_, httpOnlyWait := BuildCollectors(withoutInProcess, logr.Discard())
+	assert.Equal(t, httpOnlyWait, wait,
+		"the in-process target adds no timeout, so it must not extend the interval's wait")
+}
