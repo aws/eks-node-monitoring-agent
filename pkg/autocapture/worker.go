@@ -26,20 +26,40 @@ type Worker struct {
 
 	cooldown time.Duration
 	now      func() time.Time
-	// Kept in memory, not persisted: after a restart the worst case is one
-	// extra capture per still-failing condition, not worth persisting for.
+	// cooldownFile is where lastCapture is saved. Empty means do not persist.
+	cooldownFile string
+	// Saved to disk because a capture can itself kill NMA (OOM kill, collector
+	// panic): with an in-memory map the restarted worker would start empty and
+	// run the same capture again after every restart.
 	// No lock needed: only handle touches the map, on Start's one goroutine.
 	lastCapture map[corev1.NodeConditionType]time.Time
 }
 
-func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, log logr.Logger) *Worker {
-	return &Worker{
+func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, cooldownFile string, log logr.Logger) *Worker {
+	w := &Worker{
 		requests:    requests,
 		client:      reader,
 		log:         log,
 		cooldown:    defaultCooldown,
 		now:         time.Now,
 		lastCapture: make(map[corev1.NodeConditionType]time.Time),
+
+		cooldownFile: cooldownFile,
+	}
+	if cooldownFile != "" {
+		w.lastCapture = loadCooldowns(cooldownFile, w.now(), w.cooldown, log)
+	}
+	return w
+}
+
+// persistCooldowns saves lastCapture. A failed write is logged and ignored: it
+// must never block or crash the capture.
+func (w *Worker) persistCooldowns() {
+	if w.cooldownFile == "" {
+		return
+	}
+	if err := saveCooldowns(w.cooldownFile, w.lastCapture); err != nil {
+		w.log.Error(err, "failed to save the auto log capture cooldown file", "path", w.cooldownFile)
 	}
 }
 
@@ -86,6 +106,7 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 		}
 	}
 	w.lastCapture[req.Condition] = now
+	w.persistCooldowns()
 
 	w.log.Info("capture requested",
 		"condition", req.Condition, "reason", req.Reason,
