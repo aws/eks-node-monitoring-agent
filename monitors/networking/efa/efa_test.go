@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
@@ -178,4 +179,68 @@ func TestUtils(t *testing.T) {
 	assert.Equal(t, -1, globIndex("", 0))
 	assert.Equal(t, 0, globIndex("*", 0))
 	assert.Equal(t, 2, globIndex("*/foo/*", 1))
+}
+
+// setupDeviceHealthCounters writes device-level hw_counters for an infiniband
+// device; a negative value leaves the counter out.
+func setupDeviceHealthCounters(t *testing.T, device string, counters map[string]int) {
+	dir := filepath.Join(config.HostRoot(), "/sys/class/infiniband", device, "hw_counters")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	for name, value := range counters {
+		if value < 0 {
+			continue
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(strconv.Itoa(value)+"\n"), 0644))
+	}
+}
+
+func TestEFADeviceHealthCounters(t *testing.T) {
+	u := func(v uint64) *uint64 { return &v }
+
+	t.Run("NoInfinibandDevices", func(t *testing.T) {
+		SetupRoot(t)
+		devices, err := EFADeviceHealthCounters(context.TODO())
+		assert.NoError(t, err)
+		assert.Empty(t, devices)
+	})
+
+	t.Run("ReadsEFADevices", func(t *testing.T) {
+		SetupRoot(t)
+		SetupDevice(t, "rdmap0s31", 1, EFA_VENDOR_ID, EFA_DEVICE_ID)
+		setupDeviceHealthCounters(t, "rdmap0s31", map[string]int{"no_completion_cmds": 0, "keep_alive_rcvd": 4567, "cmds_err": 2, "create_qp_err": 9})
+		// an older driver without cmds_err.
+		SetupDevice(t, "rdmap0s32", 1, EFA_VENDOR_ID, EFA_DEVICE_ID)
+		setupDeviceHealthCounters(t, "rdmap0s32", map[string]int{"no_completion_cmds": 1, "keep_alive_rcvd": 10, "cmds_err": -1})
+
+		devices, err := EFADeviceHealthCounters(context.TODO())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []EFADeviceHealth{
+			{Device: "rdmap0s31", NoCompletionCmds: u(0), KeepAliveRcvd: u(4567), CmdsErr: u(2)},
+			{Device: "rdmap0s32", NoCompletionCmds: u(1), KeepAliveRcvd: u(10)},
+		}, devices)
+	})
+
+	t.Run("SkipsNonEFADevicesAndDevicesWithoutCounters", func(t *testing.T) {
+		SetupRoot(t)
+		SetupDevice(t, "mlx5_0", 1, "0x15b3", "0x101b")
+		setupDeviceHealthCounters(t, "mlx5_0", map[string]int{"no_completion_cmds": 1, "keep_alive_rcvd": 1})
+		SetupDevice(t, "rdmap0s31", 1, EFA_VENDOR_ID, EFA_DEVICE_ID)
+		setupDeviceHealthCounters(t, "rdmap0s31", map[string]int{"cmds_err": 3})
+
+		devices, err := EFADeviceHealthCounters(context.TODO())
+		require.NoError(t, err)
+		assert.Empty(t, devices)
+	})
+
+	t.Run("IgnoresMalformedCounters", func(t *testing.T) {
+		SetupRoot(t)
+		SetupDevice(t, "rdmap0s31", 1, EFA_VENDOR_ID, EFA_DEVICE_ID)
+		setupDeviceHealthCounters(t, "rdmap0s31", map[string]int{"keep_alive_rcvd": 5})
+		dir := filepath.Join(config.HostRoot(), "/sys/class/infiniband/rdmap0s31/hw_counters")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "no_completion_cmds"), []byte("garbage\n"), 0644))
+
+		devices, err := EFADeviceHealthCounters(context.TODO())
+		require.NoError(t, err)
+		assert.Equal(t, []EFADeviceHealth{{Device: "rdmap0s31", KeepAliveRcvd: u(5)}}, devices)
+	})
 }
