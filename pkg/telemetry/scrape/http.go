@@ -108,10 +108,17 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 	}
 	collector.failures, collector.seen, collector.lastFailure = 0, true, failure{}
 
-	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope, Insights: parsed.Insights}}
+	return buildResult(collector.cfg.Scope, parsed, collector.allow, now, &collector.mu, collector.baselines)
+}
+
+// buildResult turns one scrape's allowlisted content into a Result: gauges are
+// sent as read, counters are transformed into the delta since the last accepted report.
+// The returned Advance commits those baselines once the report lands.
+func buildResult(scope string, parsed Parsed, allow map[string]config.MetricSpec, now time.Time, mu *sync.Mutex, baselines *Baselines) Result {
+	res := Result{Scope: nodetelemetry.Scope{Name: scope, Insights: parsed.Insights}}
 	counters := map[string][]Series{}
 	for name, series := range parsed.Series {
-		spec := collector.allow[name]
+		spec := allow[name]
 		if spec.Type == config.MetricTypeCounter {
 			counters[name] = series
 			continue
@@ -119,19 +126,29 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 		// TODO: constrain to accepted config fields after adding config validation
 		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: spec.Unit, Gauges: gauges(series, spec)})
 	}
-	collector.mu.Lock()
-	deltas := collector.baselines.Observe(now, counters)
-	collector.mu.Unlock()
-	for name, sums := range sums(deltas, collector.allow) {
-		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: collector.allow[name].Unit, Sums: sums})
+	mu.Lock()
+	deltas := baselines.Observe(now, counters)
+	mu.Unlock()
+	for name, sums := range sums(deltas, allow) {
+		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: allow[name].Unit, Sums: sums})
 	}
 	sort.Slice(res.Metrics, func(left, right int) bool { return res.Metrics[left].Name < res.Metrics[right].Name })
 	res.Advance = func() {
-		collector.mu.Lock()
-		defer collector.mu.Unlock()
-		collector.baselines.Advance()
+		mu.Lock()
+		defer mu.Unlock()
+		baselines.Advance()
 	}
 	return res
+}
+
+// failedResult records a failed scrape against the baselines and returns its
+// Result. Like buildResult it is shared by every collector, so a failure
+// affects the counter baselines the same way however the scrape was made.
+func failedResult(scope, reason string, mu *sync.Mutex, baselines *Baselines) Result {
+	mu.Lock()
+	baselines.ScrapeFailed()
+	mu.Unlock()
+	return Result{Scope: nodetelemetry.Scope{Name: scope}, Failure: reason}
 }
 
 // failure is why a scrape failed: its not-reporting reason, the HTTP status if
@@ -189,10 +206,7 @@ func (collector *HTTPCollector) failed(failed failure) Result {
 		collector.cfg.Logger.Info("telemetry scrape failed", "status", failed.status, "component", collector.cfg.Scope, "url", collector.url, "reason", reason, "error", failed.cause.Error())
 		collector.lastFailure = failed
 	}
-	collector.mu.Lock()
-	collector.baselines.ScrapeFailed()
-	collector.mu.Unlock()
-	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope}, Failure: reason}
+	res := failedResult(collector.cfg.Scope, reason, &collector.mu, collector.baselines)
 	if collector.cfg.OnceSeen && !collector.seen {
 		return res
 	}
