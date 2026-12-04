@@ -5,6 +5,38 @@ All notable changes to the EKS Node Monitoring Agent will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.7.8] - 2026-12-04
+
+### What's Changed
+
+#### Features
+- Add a trigger and worker for automatic log capture ([adbdd62](https://github.com/aws/eks-node-monitoring-agent/commit/adbdd625a59f5b1ab6acf0eeab05456b5e9a6a4d))
+- Find the bucket for automatic log capture ([6b56404](https://github.com/aws/eks-node-monitoring-agent/commit/6b56404daf9d9d85e700be1879b9a5a6a4bc511b))
+- Add the AutoLogCapture field to NodeDiagnostic ([0bec9f6](https://github.com/aws/eks-node-monitoring-agent/commit/0bec9f6b2e8d5d2fa3903ab99bc75c757e687760))
+- Warn on nearly full partitions ([88e2ee2](https://github.com/aws/eks-node-monitoring-agent/commit/88e2ee24fc62b098d25ebe99a348a00437fe9c64))
+- Add PSI and a /proc/vmstat delta to the console diagnostics ([dcf95c9](https://github.com/aws/eks-node-monitoring-agent/commit/dcf95c99dc56d47af1dff98a29739a4523450e1c))
+- Add an NVML backend to the nvidia monitor ([4e6c53b](https://github.com/aws/eks-node-monitoring-agent/commit/4e6c53b8f6dcb4c25f1b5df09cf62f80affafc8b))
+- Collect all IPAMD datastore files ([411a1a9](https://github.com/aws/eks-node-monitoring-agent/commit/411a1a99026181469109acf8a4c3d4a65aaaff2c))
+- Support nodes running isolated pods (nitro-sandbox) ([3598948](https://github.com/aws/eks-node-monitoring-agent/commit/3598948552f41f84c185114a4ca3f378ddbe1998))
+- Update the NVIDIA GPU instance type list ([d8c48d6](https://github.com/aws/eks-node-monitoring-agent/commit/d8c48d64f33a81254109147cb1440f5edb1b3550))
+
+#### Bug Fixes
+- Fix Auto Mode interfaceNotUp for lo/eni/eth interfaces ([809e71c](https://github.com/aws/eks-node-monitoring-agent/commit/809e71cc7231c729c816051d078a8d480ee9685e))
+- Retry the NodeDiagnostic GetInformer instead of crashing on startup ([c34fc2d](https://github.com/aws/eks-node-monitoring-agent/commit/c34fc2d9ffd47c9482f03bf3d907e0c4d902c0bf))
+- Re-check missing IP rules and routes before reporting ([eff2ea8](https://github.com/aws/eks-node-monitoring-agent/commit/eff2ea84e47beff0e9607f7735cf93d65cd775b5))
+- Parse the nitro-sandbox shim config as TOML ([696e3ab](https://github.com/aws/eks-node-monitoring-agent/commit/696e3ab5aff60e0c2de614afae1e63f5f3c053c8))
+- Add a 10s console write deadline so a stalled console cannot block diagnostics ([aa948f0](https://github.com/aws/eks-node-monitoring-agent/commit/aa948f0a840207afa394e48ed8b30e2576ec60b9))
+
+#### Dependencies
+- Bump Go to 1.27.4 ([c028159](https://github.com/aws/eks-node-monitoring-agent/commit/c0281592e09dae29193d9ab2ba0e1ce9871dbe34))
+- Bump go.opentelemetry.io/otel/trace from 1.46.0 to 1.47.0 ([4c6d536](https://github.com/aws/eks-node-monitoring-agent/commit/4c6d536cfa02e2a968ecb6a87b085f8b56be49bc))
+
+#### CI & Build
+- Add the NvidiaHealthyVerdict e2e test ([502f452](https://github.com/aws/eks-node-monitoring-agent/commit/502f45293735f88abbbf1d917b81e94dbe752412))
+- Add a --test-image flag for e2e fault-injection helper pods ([fb35806](https://github.com/aws/eks-node-monitoring-agent/commit/fb358066451f9f525c814c47d23e66d4c2b0f3ad))
+- Read the pidfd inode in nitro-sandbox tests instead of assuming one ([b2835ef](https://github.com/aws/eks-node-monitoring-agent/commit/b2835efcd6e60d3b110c2691a546fe4ca79f2a2f))
+- Bump the CI timeout to 60m ([419c351](https://github.com/aws/eks-node-monitoring-agent/commit/419c351a2f9cebee7b7ca87948e4630f23d30b45))
+
 ## [v1.7.7] - 2026-11-06
 
 ### What's Changed
@@ -336,6 +368,7 @@ This release rebuilds the agent against the latest distro minimal image, and pic
 ### What's Changed
 - Update base DCGM image to 4.5.2-4.8.1-ubuntu22.04 to resolve CVEs ([1a2cda4](https://github.com/aws/eks-node-monitoring-agent/commit/1a2cda4))
 
+[v1.7.8]: https://github.com/aws/eks-node-monitoring-agent/compare/v1.7.7...v1.7.8
 [v1.7.7]: https://github.com/aws/eks-node-monitoring-agent/compare/v1.7.6...v1.7.7
 [v1.7.6]: https://github.com/aws/eks-node-monitoring-agent/compare/v1.7.5...v1.7.6
 [v1.7.5]: https://github.com/aws/eks-node-monitoring-agent/compare/v1.7.4...v1.7.5
