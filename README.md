@@ -67,6 +67,8 @@ The networking monitor also supports `excludedInterfaceNameRegexps` to suppress 
 
 By default the following interfaces are excluded: kernel tunnel fallback devices (`gre*`, `gretap*`, `erspan*`, `ip6gre*`, `ip6gretap*`, `tunl*`, `sit*`, `ip6tnl*`) and InfiniBand / IPoIB interfaces (`ib*`, `ibp*`). Setting `excludedInterfaceNameRegexps` overrides this default; set it to an empty list to disable exclusions entirely.
 
+On EKS Auto Mode nodes, `InterfaceNotUp` / `InterfaceNotRunning` are only evaluated for interfaces managed by EKS: the loopback device (`lo`), VPC CNI ENIs (`eth*`; Auto Mode boots with `net.ifnames=0`) and VPC CNI pod veths (`eni*`). Interfaces created by workloads are ignored, since Auto Mode replaces nodes on these conditions and the state of a workload-created interface does not reflect node health.
+
 ```yaml
 nodeAgent:
   monitors:

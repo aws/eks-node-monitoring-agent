@@ -232,6 +232,76 @@ func TestNetworkingPeriodic(t *testing.T) {
 		}
 	})
 
+	t.Run("AutoModeOnlyChecksManagedInterfaces", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			autoMode bool
+			intf     string
+			reported bool
+		}{
+			{"AutoEth", true, "eth0", true},
+			{"AutoSecondaryEth", true, "eth3", true},
+			{"AutoPodVeth", true, "enif609533d9c3", true},
+			{"AutoPredictableName", true, "ens5", false},
+			{"AutoCustomerInterface", true, "strix0", false},
+			{"AutoCustomerBridge", true, "br-1234abcd", false},
+			{"AutoEthLookalike", true, "eth0-custom", false},
+			{"NonAutoCustomerInterface", false, "strix0", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mon := NewNetworkingMonitor()
+				mockManager := &mockManager{
+					obs: observer.BaseObserver{},
+					res: make(chan monitor.Condition, 5),
+				}
+				mon.Register(context.TODO(), mockManager)
+				mon.runtimeContext = &config.RuntimeContext{}
+				if tc.autoMode {
+					mon.runtimeContext.AddTags(config.EKSAuto)
+				}
+
+				interfaces := []net.Interface{
+					{Name: "lo", Flags: net.FlagUp | net.FlagRunning | net.FlagLoopback},
+					{Name: tc.intf, Flags: net.FlagMulticast | net.FlagBroadcast},
+				}
+				for i := 0; i < 2; i++ {
+					require.NoError(t, mon.checkInterfaces(interfaces))
+				}
+				select {
+				case monitorResult := <-mockManager.res:
+					if !tc.reported {
+						t.Fatalf("unexpected notification for %q: %v", tc.intf, monitorResult)
+					}
+					assert.Equal(t, "InterfaceNotUp", monitorResult.Reason)
+				default:
+					if tc.reported {
+						t.Fatalf("missing notification for %q", tc.intf)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("AutoModeLoopbackStillChecked", func(t *testing.T) {
+		mon := NewNetworkingMonitor()
+		mockManager := &mockManager{
+			obs: observer.BaseObserver{},
+			res: make(chan monitor.Condition, 5),
+		}
+		mon.Register(context.TODO(), mockManager)
+		mon.runtimeContext = &config.RuntimeContext{}
+		mon.runtimeContext.AddTags(config.EKSAuto)
+
+		interfaces := []net.Interface{{Name: "eth0", Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast | net.FlagBroadcast}}
+		require.NoError(t, mon.checkInterfaces(interfaces))
+		select {
+		case monitorResult := <-mockManager.res:
+			assert.Equal(t, "MissingLoopbackInterface", monitorResult.Reason)
+		default:
+			t.Fatalf("missing MissingLoopbackInterface notification")
+		}
+	})
+
 	t.Run("InvalidRegexpReturnsError", func(t *testing.T) {
 		mon := NewNetworkingMonitor()
 		assert.Error(t, mon.SetExcludedInterfaceNameRegexps([]string{`^ibp[0-9+$`}))

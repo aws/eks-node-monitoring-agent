@@ -262,7 +262,8 @@ NetworkingReady:
       suppress this for known non-node-networking interfaces (e.g. IPoIB
       interfaces such as `ibp115s0f0`), set `excludedInterfaceNameRegexps`
       under `nodeAgent.monitors.networking` in the Helm values or under
-      `monitors.networking` in the config file at `/etc/nma/config.yaml`.
+      `monitors.networking` in the config file at `/etc/nma/config.yaml`. On EKS Auto Mode, only
+      `lo` and VPC CNI managed interfaces (`eth*`, `eni*`) are checked.
   InterfaceNotUp:
     Template: 'InterfaceNotUp'
     DefaultSeverity: 'Fatal'
@@ -271,7 +272,8 @@ NetworkingReady:
       suppress this for known non-node-networking interfaces (e.g. IPoIB
       interfaces such as `ibp115s0f0`), set `excludedInterfaceNameRegexps`
       under `nodeAgent.monitors.networking` in the Helm values or under
-      `monitors.networking` in the config file at `/etc/nma/config.yaml`.
+      `monitors.networking` in the config file at `/etc/nma/config.yaml`. On EKS Auto Mode, only
+      `lo` and VPC CNI managed interfaces (`eth*`, `eni*`) are checked.
   NPARepeatedlyRestart:
     Template: 'NPARepeatedlyRestart'
     DefaultSeverity: 'Warning'
