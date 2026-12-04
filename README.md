@@ -125,6 +125,26 @@ When a monitor is disabled:
 - Its health checks are not executed.
 - The corresponding `NodeCondition` (e.g., `NetworkingReady`) is not set on the node, avoiding false-positive healthy status for unmonitored subsystems.
 
+## Logging
+
+The agent writes JSON logs to stderr. The `-v` (`--verbosity`) flag controls how much it logs:
+
+| Verbosity | What is logged |
+|---|---|
+| `0` (default) | `info`, `error` and above |
+| `1` | adds debug lines, such as checks skipped for a tick |
+| `2` | adds more detailed debug lines, such as DCGM, NVMe and startup details |
+| `4`–`6` | per-device and per-field detail, such as devices and fields a monitor skips |
+
+Every line above `0` is labelled `"level":"debug"`. To raise the verbosity with Helm, add the flag to `nodeAgent.additionalArgs`. Setting this list replaces the chart's default, so keep `--metrics-address=:8003`:
+
+```yaml
+nodeAgent:
+  additionalArgs:
+    - "--metrics-address=:8003"
+    - "-v=2"
+```
+
 ## Building
 
 ```bash
