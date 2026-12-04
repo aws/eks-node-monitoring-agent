@@ -272,7 +272,8 @@ func (c *Checker) eligible(pod *corev1.Pod, now time.Time) (agent, string) {
 		from = oldest
 	}
 	if span := now.Sub(from); span < c.cfg.MinHistory {
-		return agent{}, fmt.Sprintf("only %s of data since the agent started (need %s)", span.Round(time.Minute), c.cfg.MinHistory)
+		// during the warm-up the span is negative: there's no usable data yet.
+		return agent{}, fmt.Sprintf("only %s of data since the agent started (need %s)", max(span, 0).Round(time.Minute), c.cfg.MinHistory)
 	}
 	return agent{from: from, limit: limit, ageHours: now.Sub(started).Hours()}, ""
 }

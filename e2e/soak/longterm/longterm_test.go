@@ -219,10 +219,12 @@ func TestSystemicRule(t *testing.T) {
 func TestNodesWithoutEnoughHistoryAreSkipped(t *testing.T) {
 	r := check(t, []node{
 		{name: "new", pool: workload.SoakPool, age: 10 * time.Hour, growth: 5 * mi},
+		{name: "warming-up", pool: workload.SoakPool, age: 5 * time.Minute},
 		{name: "nolimit", pool: workload.SoakPool, age: 100 * time.Hour, noLimit: true},
 		{name: "old", pool: workload.SoakPool, age: 100 * time.Hour},
 	})
-	assert.Equal(t, 2, r.Skipped)
+	assert.Equal(t, 3, r.Skipped)
+	assert.Contains(t, byName(r, "warming-up").Skipped, "only 0s of data", "no negative span during the warm-up")
 	assert.Contains(t, byName(r, "new").Skipped, "since the agent started")
 	assert.Contains(t, byName(r, "nolimit").Skipped, "no memory limit")
 	assert.Empty(t, byName(r, "old").Skipped)
