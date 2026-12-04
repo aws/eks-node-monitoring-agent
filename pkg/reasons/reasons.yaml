@@ -489,8 +489,8 @@ AcceleratedHardwareReady:
     DefaultSeverity: 'Warning'
     Description: >-
       A GPU fabric health mask decoded as a fault, but nvidia-smi reports the
-      fabric health as Healthy on every GPU, so the node is not marked for
-      replacement.
+      fabric health summary as Healthy and each faulting sub-field as healthy
+      on every GPU, so the node is not marked for replacement.
   NeuronDMAError:
     Template: 'NeuronDMAError'
     DefaultSeverity: 'Fatal'

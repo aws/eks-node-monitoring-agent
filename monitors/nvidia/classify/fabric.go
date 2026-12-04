@@ -78,12 +78,14 @@ func fabricHealthMaskFaults(mask int64) []fabricFault {
 // sub-field and lists a stale WIDTH of 0x11.
 // ref: https://docs.nvidia.com/deploy/nvml-api/group__nvmlFabricDefs.html (NVML_GPU_FABRIC_HEALTH_MASK_*, NVML_GPU_FABRIC_HEALTH_GET)
 // ref: https://github.com/NVIDIA/DCGM/blob/master/dcgmlib/dcgm_fields.h (DCGM_FI_DEV_FABRIC_HEALTH_MASK = 174)
+// ref: https://docs.nvidia.com/deploy/nvidia-smi/index.html (Fabric > Health values)
 type fabricHealthSubField struct {
-	name      string
-	smiName   string // the matching <fabric><health> element in `nvidia-smi -q -x`
-	shift     uint
-	widthMask int64
-	fault     func(v int64) bool
+	name       string
+	smiName    string // the matching <fabric><health> element in `nvidia-smi -q -x`
+	smiHealthy string // the value nvidia-smi prints for it when it is healthy
+	shift      uint
+	widthMask  int64
+	fault      func(v int64) bool
 }
 
 // faultWhenTrue reports a fault only for the True state (value 1).
@@ -91,12 +93,12 @@ func faultWhenTrue(v int64) bool { return v == 1 }
 
 var fabricHealthSubFields = []fabricHealthSubField{
 	// Boolean sub-fields: 0=NotSupported, 1=True (fault), 2=False (healthy).
-	{name: "degraded_bw", smiName: "bandwidth", shift: 0, widthMask: 0x3, fault: faultWhenTrue},
-	{name: "route_recovery", smiName: "route_recovery_in_progress", shift: 2, widthMask: 0x3, fault: faultWhenTrue},
-	{name: "route_unhealthy", smiName: "route_unhealthy", shift: 4, widthMask: 0x3, fault: faultWhenTrue},
-	{name: "access_timeout_recovery", smiName: "access_timeout_recovery", shift: 6, widthMask: 0x3, fault: faultWhenTrue},
+	{name: "degraded_bw", smiName: "bandwidth", smiHealthy: "Full", shift: 0, widthMask: 0x3, fault: faultWhenTrue},
+	{name: "route_recovery", smiName: "route_recovery_in_progress", smiHealthy: "False", shift: 2, widthMask: 0x3, fault: faultWhenTrue},
+	{name: "route_unhealthy", smiName: "route_unhealthy", smiHealthy: "False", shift: 4, widthMask: 0x3, fault: faultWhenTrue},
+	{name: "access_timeout_recovery", smiName: "access_timeout_recovery", smiHealthy: "False", shift: 6, widthMask: 0x3, fault: faultWhenTrue},
 	// Incorrect configuration: 0=NotSupported, 1=None (correct), >=2=incorrect.
-	{name: "incorrect_configuration", smiName: "incorrect_configuration", shift: 8, widthMask: 0xf, fault: func(v int64) bool { return v >= 2 }},
+	{name: "incorrect_configuration", smiName: "incorrect_configuration", smiHealthy: "None", shift: 8, widthMask: 0xf, fault: func(v int64) bool { return v >= 2 }},
 	// partition_assigned (shift 12) is informational, not a health fault, so
 	// it is intentionally omitted.
 }

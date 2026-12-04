@@ -63,14 +63,14 @@ func TestClassify_currentPolicy(t *testing.T) {
 func u64(v uint64) *uint64 { return &v }
 
 // crossCheck returns n GPUs with the given summaries; GPUs past the end get the
-// last one. Every GPU reports each fabric health sub-field as False, unless
+// last one. Every GPU reports each fabric health sub-field as healthy, unless
 // subFields is non-nil, in which case it is used as given.
 func crossCheck(n int, processesRunning bool, subFields map[string]string, summaries ...string) *FabricCrossCheck {
 	check := &FabricCrossCheck{ProcessesRunning: processesRunning}
 	for i := 0; i < n; i++ {
 		sf := subFields
 		if sf == nil {
-			sf = map[string]string{"bandwidth": "False", "route_recovery_in_progress": "False", "route_unhealthy": "False", "access_timeout_recovery": "False", "incorrect_configuration": "False"}
+			sf = map[string]string{"bandwidth": "Full", "route_recovery_in_progress": "False", "route_unhealthy": "False", "access_timeout_recovery": "False", "incorrect_configuration": "None"}
 		}
 		summary := summaries[min(i, len(summaries)-1)]
 		check.GPUs = append(check.GPUs, GPUFabricHealth{BusID: fmt.Sprintf("00000000:%02x:00.0", 0x51+i), HealthSummary: summary, SubFields: sf})
@@ -95,11 +95,14 @@ func TestClassify_fabricCrossCheck(t *testing.T) {
 		{"summary Healthy and sub-field False on all GPUs => Warning",
 			NormalizedSignals{FabricHealthMask: u64(0x40), GPUCount: u(8), FabricCrossCheck: crossCheck(8, true, nil, "Healthy")},
 			[]monitor.Condition{{Reason: "NvidiaFabricWarning", Message: fault + "; nvidia-smi reports access_timeout_recovery False and fabric health summary Healthy on all 8 GPUs; GPU processes running: yes", Severity: monitor.SeverityWarning}}},
-		{"every faulting sub-field must be False => Warning",
+		{"every faulting sub-field healthy => Warning",
 			NormalizedSignals{FabricHealthMask: u64(0x11), GPUCount: u(8), FabricCrossCheck: crossCheck(8, false, nil, "Healthy")},
-			[]monitor.Condition{{Reason: "NvidiaFabricWarning", Message: multiFault + "; nvidia-smi reports bandwidth, route_unhealthy False and fabric health summary Healthy on all 8 GPUs; GPU processes running: no", Severity: monitor.SeverityWarning}}},
-		{"one of two faulting sub-fields not False => Fatal naming it",
-			NormalizedSignals{FabricHealthMask: u64(0x11), GPUCount: u(1), FabricCrossCheck: crossCheck(1, false, map[string]string{"bandwidth": "False", "route_unhealthy": "N/A"}, "Healthy")},
+			[]monitor.Condition{{Reason: "NvidiaFabricWarning", Message: multiFault + "; nvidia-smi reports bandwidth Full, route_unhealthy False and fabric health summary Healthy on all 8 GPUs; GPU processes running: no", Severity: monitor.SeverityWarning}}},
+		{"incorrect_configuration healthy is None => Warning",
+			NormalizedSignals{FabricHealthMask: u64(0x200), GPUCount: u(8), FabricCrossCheck: crossCheck(8, false, nil, "Healthy")},
+			[]monitor.Condition{{Reason: "NvidiaFabricWarning", Message: "GPU fabric health mask 0x200: incorrect_configuration=2; nvidia-smi reports incorrect_configuration None and fabric health summary Healthy on all 8 GPUs; GPU processes running: no", Severity: monitor.SeverityWarning}}},
+		{"one of two faulting sub-fields not healthy => Fatal naming it",
+			NormalizedSignals{FabricHealthMask: u64(0x11), GPUCount: u(1), FabricCrossCheck: crossCheck(1, false, map[string]string{"bandwidth": "Full", "route_unhealthy": "N/A"}, "Healthy")},
 			[]monitor.Condition{{Reason: "NvidiaFabricError", Message: multiFault + `; nvidia-smi reports route_unhealthy "N/A" for GPU 00000000:51:00.0`, Severity: monitor.SeverityFatal}}},
 		{"summary Healthy but sub-field True => Fatal",
 			NormalizedSignals{FabricHealthMask: u64(0x40), GPUCount: u(8), FabricCrossCheck: crossCheck(8, true, map[string]string{"access_timeout_recovery": "True"}, "Healthy")},

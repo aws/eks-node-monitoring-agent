@@ -91,7 +91,7 @@ If auto repair is enabled, the repair actions that are listed start 10 minutes a
 
 |NvidiaFabricWarning
 |Event
-|A GPU fabric health mask decoded as a fault, but nvidia-smi reports the fabric health as Healthy on every GPU, so the node is not marked for replacement.
+|A GPU fabric health mask decoded as a fault, but nvidia-smi reports the fabric health summary as Healthy and each faulting sub-field as healthy on every GPU, so the node is not marked for replacement.
 
 |NvidiaLibraryNotFound
 |Event

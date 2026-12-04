@@ -1,0 +1,36 @@
+<?xml version="1.0" ?>
+<!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v13.dtd">
+<nvidia_smi_log>
+	<timestamp>Tue Oct 20 16:46:57 2026</timestamp>
+	<driver_version>580.178.04</driver_version>
+	<cuda_version>13.0</cuda_version>
+	<attached_gpus>1</attached_gpus>
+	<gpu id="00000000:31:00.0">
+		<product_name>NVIDIA L4</product_name>
+		<fabric>
+			<state>N/A</state>
+			<status>N/A</status>
+			<cliqueId>N/A</cliqueId>
+			<clusterUuid>N/A</clusterUuid>
+			<health>
+				<summary>N/A</summary>
+				<bandwidth>N/A</bandwidth>
+				<route_recovery_in_progress>N/A</route_recovery_in_progress>
+				<route_unhealthy>N/A</route_unhealthy>
+				<access_timeout_recovery>N/A</access_timeout_recovery>
+				<incorrect_configuration>N/A</incorrect_configuration>
+				<partition_assigned>N/A</partition_assigned>
+			</health>
+		</fabric>
+		<processes>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>4029</pid>
+				<type>C</type>
+				<process_name>python</process_name>
+				<used_memory>236 MiB</used_memory>
+			</process_info>
+		</processes>
+	</gpu>
+</nvidia_smi_log>
