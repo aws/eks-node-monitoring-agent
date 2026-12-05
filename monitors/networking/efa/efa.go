@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -344,4 +345,80 @@ func readDeviceInfo(deviceDir string) (string, string, error) {
 		return "", "", err
 	}
 	return strings.TrimSpace(string(vendor)), strings.TrimSpace(string(device)), nil
+}
+
+// EFA device-level counters that show whether the device still responds to
+// the efa driver. They live under /sys/class/infiniband/<dev>/hw_counters/,
+// next to the per-port counters read by HardwareCounters.
+// https://github.com/torvalds/linux/blob/master/drivers/infiniband/hw/efa/efa_verbs.c
+const (
+	// noCompletionCmdsCounter counts admin commands the device never answered.
+	// The driver closes the admin queue when this happens, so every later
+	// command fails until the device is reset.
+	noCompletionCmdsCounter = "no_completion_cmds"
+	// keepAliveRcvdCounter counts keep-alive notifications from the device.
+	keepAliveRcvdCounter = "keep_alive_rcvd"
+	// cmdsErrCounter counts admin commands that failed. Applications can cause
+	// these too, for example by running out of resources, so it only adds
+	// context to a report.
+	cmdsErrCounter = "cmds_err"
+)
+
+// EFADeviceHealth is the device-level health counters of one EFA device. A
+// counter the driver does not expose is nil.
+type EFADeviceHealth struct {
+	// Device is the infiniband device name, for example rdmap0s31.
+	Device           string
+	NoCompletionCmds *uint64
+	KeepAliveRcvd    *uint64
+	CmdsErr          *uint64
+}
+
+// EFADeviceHealthCounters returns the device-level health counters of each EFA
+// device.
+func EFADeviceHealthCounters(ctx context.Context) ([]EFADeviceHealth, error) {
+	entries, err := os.ReadDir(config.ToHostPath(infinibandSysfsPath))
+	if err != nil {
+		// nodes without any rdma devices do not have the infiniband class.
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var devices []EFADeviceHealth
+	for _, entry := range entries {
+		// NOTE: entries are symlinks into the pci device tree, so we don't
+		// filter on entry.IsDir().
+		vendorId, deviceId, err := readInfinibandDeviceInfo(entry.Name())
+		if err != nil || vendorId != EFA_VENDOR_ID || !strings.HasPrefix(deviceId, EFA_DEVICE_ID_PREFIX) {
+			continue
+		}
+		counterDir := config.ToHostPath(filepath.Join(infinibandSysfsPath, entry.Name(), "hw_counters"))
+		device := EFADeviceHealth{
+			Device:           entry.Name(),
+			NoCompletionCmds: readCounter(counterDir, noCompletionCmdsCounter),
+			KeepAliveRcvd:    readCounter(counterDir, keepAliveRcvdCounter),
+			CmdsErr:          readCounter(counterDir, cmdsErrCounter),
+		}
+		if device.NoCompletionCmds == nil && device.KeepAliveRcvd == nil {
+			log.FromContext(ctx).V(4).Info("skipping EFA device without device-level health counters", "device", entry.Name())
+			continue
+		}
+		devices = append(devices, device)
+	}
+	return devices, nil
+}
+
+// readCounter reads a counter file, or returns nil if it is missing or not a
+// number.
+func readCounter(dir, name string) *uint64 {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return nil
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &value
 }

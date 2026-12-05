@@ -319,6 +319,15 @@ NetworkingReady:
       instance, for three consecutive checks. A device is available when it is
       bound to the efa driver and its port is ACTIVE and LinkUp. Missing rails
       may reduce the network bandwidth available across rails.
+  EFADeviceUnresponsive:
+    Template: 'EFADeviceUnresponsive'
+    DefaultSeverity: 'Warning'
+    Description: >-
+      An EFA device stopped responding to the efa driver: it left an admin
+      command unanswered, or it stopped sending keep-alives for two
+      consecutive checks. The device can still be bound to the efa driver and
+      report an ACTIVE port, but EFA traffic on it fails until the device is
+      reset.
   CoreDNSCorefileValidationFailed:
     Template: 'CoreDNSCorefileValidationFailed'
     DefaultSeverity: 'Warning'
