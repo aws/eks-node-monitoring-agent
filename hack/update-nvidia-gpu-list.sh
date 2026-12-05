@@ -10,7 +10,7 @@ mapfile -t REGIONS < <(
 )
 
 # Hard code just preview instance types or ones that may not show up in Describe responses
-ALL_TYPES=("p6e-gb200.36xlarge" "p6e-gb300.36xlarge" "p6-b300.48xlarge" "p6-b200.48xlarge") 
+ALL_TYPES=("p6e-gb200.36xlarge" "p6e-gb300.36xlarge" "p6-b300.48xlarge" "p6-b200.48xlarge" "p7-verarubin.88xlarge") 
 
 # Fetch instance types from each region and filter by Manufacturer=NVIDIA
 for REGION in "${REGIONS[@]}"; do

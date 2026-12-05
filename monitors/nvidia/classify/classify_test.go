@@ -69,7 +69,7 @@ func u64(v uint64) *uint64 { return &v }
 // (which sets the node condition); any other code must classify as a Warning
 // NvidiaXID<code>Warning (a Kubernetes event only).
 func TestClassify_xidAllowlist(t *testing.T) {
-	wellKnown := []uint{46, 48, 54, 62, 63, 64, 74, 79, 95, 109, 110, 119, 120, 136, 140, 142, 143, 151, 155, 156, 158}
+	wellKnown := []uint{46, 48, 54, 62, 63, 64, 74, 79, 95, 109, 110, 119, 120, 136, 140, 142, 143, 151, 155, 156, 158, 160, 161, 167, 169, 171, 172, 173, 175, 179, 180, 181, 182, 184}
 
 	sorted := slices.Clone(WellKnownXidCodes)
 	slices.Sort(sorted)
