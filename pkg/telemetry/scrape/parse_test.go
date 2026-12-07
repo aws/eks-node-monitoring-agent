@@ -7,6 +7,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -18,7 +19,7 @@ import (
 const textCT = "text/plain; version=0.0.4"
 
 var testAllow = map[string]config.MetricSpec{
-	"foo_total":                    {Name: "foo_total", Type: config.MetricTypeCounter, MaxSeries: 2},
+	"foo_total":                    {Name: "foo_total", Type: config.MetricTypeCounter, MaxSeries: lo.ToPtr(2)},
 	nodetelemetry.MetricEksInsight: {Name: nodetelemetry.MetricEksInsight},
 }
 
@@ -61,12 +62,12 @@ func TestParse_MaxSeriesCountsSentSeries(t *testing.T) {
 	body := "# TYPE foo_total counter\n" +
 		"foo_total{api=\"A\",code=\"200\"} 1\nfoo_total{api=\"A\",code=\"500\"} 1\n" +
 		"foo_total{api=\"B\",code=\"200\"} 1\nfoo_total{api=\"B\",code=\"500\"} 1\n"
-	byAPI := map[string]config.MetricSpec{"foo_total": {Name: "foo_total", Type: config.MetricTypeCounter, Labels: []string{"api"}, MaxSeries: 2}}
+	byAPI := map[string]config.MetricSpec{"foo_total": {Name: "foo_total", Type: config.MetricTypeCounter, Labels: []string{"api"}, MaxSeries: lo.ToPtr(2)}}
 	res, err := Parse(textCT, strings.NewReader(body), byAPI, 1<<20, "")
 	require.NoError(t, err)
 	assert.Len(t, res.Series["foo_total"], 4, "4 source series, but only 2 distinct api values are sent, which is within MaxSeries")
 
-	byCode := map[string]config.MetricSpec{"foo_total": {Name: "foo_total", Type: config.MetricTypeCounter, Labels: []string{"api", "code"}, MaxSeries: 2}}
+	byCode := map[string]config.MetricSpec{"foo_total": {Name: "foo_total", Type: config.MetricTypeCounter, Labels: []string{"api", "code"}, MaxSeries: lo.ToPtr(2)}}
 	res, err = Parse(textCT, strings.NewReader(body), byCode, 1<<20, "")
 	require.NoError(t, err)
 	assert.NotContains(t, res.Series, "foo_total", "4 distinct api/code pairs would be sent, which exceeds MaxSeries")
