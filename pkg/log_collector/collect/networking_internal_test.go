@@ -71,7 +71,7 @@ echo "config of $2"
 	require.NoError(t, err)
 
 	// 99-default.link was already dumped by the per-interface view, and
-	// 10-eth0.network exists in /etc and /usr/lib: the /etc copy overrides it.
+	// 10-eth0.network exists in /etc and /usr/lib: it is dumped once.
 	dumped := map[string]bool{"99-default.link": true}
 	units := []string{
 		"/etc/systemd/network/10-eth0.network",
@@ -174,15 +174,35 @@ esac
 }
 
 // systemdNetworkConfig must keep going when networkctl fails: it records the
-// failure and still dumps the unit files. Commands can't run under a temp Root
-// (osext chroots them), so networkctl failing is the state under test. The
-// dump itself is covered by TestDumpNetworkdUnits.
+// failure and still dumps the unit files.
 func TestSystemdNetworkConfigNetworkctlFails(t *testing.T) {
-	root, dst := t.TempDir(), t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "etc/systemd/network"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "etc/systemd/network/10-eth0.network"), []byte("[Match]\n"), 0o644))
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"networkctl": "#!/bin/sh\nexit 1\n",
+		// echo the unit argument so the output file records which unit was dumped
+		"systemd-analyze": "#!/bin/sh\necho \"config of $2\"\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
+	}
+	t.Setenv("PATH", bin)
 
-	acc, err := NewAccessor(context.Background(), Config{Root: root, Destination: dst})
+	// point the unit directories at temp dirs so the build host's are not read
+	etcDir, libDir := t.TempDir(), t.TempDir()
+	oldDirs := networkdConfigDirs
+	networkdConfigDirs = []string{etcDir, libDir}
+	t.Cleanup(func() { networkdConfigDirs = oldDirs })
+	for _, f := range []string{
+		filepath.Join(etcDir, "10-eth0.network"),
+		filepath.Join(etcDir, "20-bond0.netdev"),
+		filepath.Join(libDir, "99-default.link"),
+	} {
+		require.NoError(t, os.WriteFile(f, []byte("[Match]\n"), 0o644))
+	}
+
+	dst := t.TempDir()
+	// Root must be "/" here: a non-root Root makes osext chroot the command,
+	// which an unprivileged test cannot do.
+	acc, err := NewAccessor(context.Background(), Config{Root: "/", Destination: dst})
 	require.NoError(t, err)
 
 	require.NoError(t, systemdNetworkConfig(acc))
@@ -190,7 +210,13 @@ func TestSystemdNetworkConfigNetworkctlFails(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dst, "networking/CheckMacAddressPolicy.log"))
 	require.NoError(t, err)
 	assert.Contains(t, string(got), "Failed to get network interfaces")
-	// the output directory is created after the networkctl step, so it only
-	// exists if the function carried on past the failure
-	assert.DirExists(t, filepath.Join(dst, "networking/systemd-network"))
+	for name, unit := range map[string]string{
+		"10-eth0.network": filepath.Join(etcDir, "10-eth0.network"),
+		"20-bond0.netdev": filepath.Join(etcDir, "20-bond0.netdev"),
+		"99-default.link": filepath.Join(libDir, "99-default.link"),
+	} {
+		got, err := os.ReadFile(filepath.Join(dst, "networking/systemd-network", name))
+		require.NoError(t, err, name)
+		assert.Equal(t, "config of "+unit+"\n", string(got), name)
+	}
 }
