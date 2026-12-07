@@ -16,17 +16,20 @@ func (m Nodeadm) Collect(acc *Accessor) error {
 	return errors.Join(
 		acc.CommandOutput([]string{"journalctl", "-o", "short-iso-precise", "-u", "nodeadm-config"}, "nodeadm/nodeadm-config.log", CommandOptionsNone),
 		acc.CommandOutput([]string{"journalctl", "-o", "short-iso-precise", "-u", "nodeadm-run"}, "nodeadm/nodeadm-run.log", CommandOptionsNone),
-		// the boot-hook unit only exists on AL2023 AMIs with nodeadm boot
-		// hooks; an empty journal on other hosts is harmless.
+		// the boot-hook unit only exists on AMIs that install nodeadm boot
+		// hooks (AL2023, AL2027); an empty journal on other hosts is harmless.
 		acc.CommandOutput([]string{"journalctl", "-o", "short-iso-precise", "-u", "nodeadm-boot-hook"}, "nodeadm/nodeadm-boot-hook.log", CommandOptionsNone),
 		udevNetManagerJournals(acc),
 	)
 }
 
-// udevNetManagerJournals collects the per-interface udev-net-manager@<iface>
-// unit journals for every interface cached under udevNetManagerCacheDir, which
-// is where multi-NIC interface bring-up failures on AL2023 are recorded. A
-// missing cache directory means the host does not use udev-net-manager.
+// udevNetManagerJournals collects the udev-net-manager@<iface> unit journal for
+// every interface cached under udevNetManagerCacheDir. nodeadm caches which
+// manager (systemd-networkd or the VPC CNI) owns each interface once it has
+// decided, so an interface whose unit failed before that point has no cache
+// entry and its journal is not collected (eks-log-collector.sh has the same
+// limit). A missing cache directory means the host does not use
+// udev-net-manager.
 func udevNetManagerJournals(acc *Accessor) error {
 	ifaces, err := cachedUdevInterfaces(acc)
 	if err != nil {
