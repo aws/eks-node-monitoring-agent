@@ -47,12 +47,10 @@ func TestSysctlPartialReadFailure(t *testing.T) {
 			require.NoError(t, err)
 
 			err = sysctl(acc)
-
 			if tc.wantErr {
 				assert.Error(t, err)
 				return
 			}
-
 			require.NoError(t, err)
 			got, err := os.ReadFile(filepath.Join(dst, "sysctls/sysctl_all.txt"))
 			require.NoError(t, err)
@@ -165,7 +163,8 @@ func TestLargeEnvironmentsEdgeCases(t *testing.T) {
 	}
 }
 
-// an unreadable environ (another user's process) is skipped, not an error.
+// an unreadable environ (for example, the process exited between listing /proc
+// and reading it) is skipped, not an error.
 func TestLargeEnvironmentsUnreadable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a chmod 000 file, so the file is not unreadable")
