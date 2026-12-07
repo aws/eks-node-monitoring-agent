@@ -549,6 +549,7 @@ spec:
                 - p6-b300.48xlarge
                 - p6e-gb200.36xlarge
                 - p6e-gb300.36xlarge
+                - p7-rubin.48xlarge
               - key: eks.amazonaws.com/compute-type
                 operator: NotIn
                 values:
