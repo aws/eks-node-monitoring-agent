@@ -141,14 +141,15 @@ func systemdNetworkConfig(acc *Accessor) error {
 				outputPath, CommandOptionsIgnoreFailure))
 	}
 
-	// Also dump the units that no interface is using
+	// Also dump every unit not already dumped above
 	units, err := networkdUnitFiles(acc)
 	merr = errors.Join(merr, err)
 	return errors.Join(merr, dumpNetworkdUnits(acc, units, dumped))
 }
 
-// networkdConfigDirs are the directories systemd-networkd reads units from, in
-// precedence order. /lib only differs from /usr/lib where /usr isn't merged.
+// networkdConfigDirs are the directories systemd-networkd and systemd-udevd
+// read units from, in precedence order. /lib only differs from /usr/lib where
+// /usr isn't merged.
 // see: https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html
 var networkdConfigDirs = []string{
 	"/etc/systemd/network",
@@ -158,10 +159,11 @@ var networkdConfigDirs = []string{
 	"/lib/systemd/network",
 }
 
-// networkdUnitSuffixes are the unit types systemd-networkd loads.
+// networkdUnitSuffixes are the unit types systemd-networkd (.network/.netdev)
+// and systemd-udevd (.link) load.
 var networkdUnitSuffixes = []string{".link", ".network", ".netdev"}
 
-// networkdUnitFiles lists the networkd units in networkdConfigDirs, in
+// networkdUnitFiles lists the unit files in networkdConfigDirs, in
 // precedence order, as host paths. Symlinks are listed, not followed: an
 // absolute target would resolve against the agent's filesystem, not the host's.
 func networkdUnitFiles(acc *Accessor) ([]string, error) {
@@ -193,8 +195,10 @@ func networkdUnitFiles(acc *Accessor) ([]string, error) {
 	return units, merr
 }
 
-// dumpNetworkdUnits dumps the units not already in dumped. units are in
-// precedence order, so only the copy systemd uses is dumped.
+// dumpNetworkdUnits dumps the units whose names are not already in dumped.
+// systemd-analyze cat-config resolves the name across the config directories
+// itself, printing the copy systemd uses plus its drop-ins, so deduplicating
+// by name only avoids running it more than once per name.
 func dumpNetworkdUnits(acc *Accessor, units []string, dumped map[string]bool) error {
 	var merr error
 	for _, unit := range units {
