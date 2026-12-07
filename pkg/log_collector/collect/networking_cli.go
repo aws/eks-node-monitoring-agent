@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,8 +22,8 @@ const (
 const (
 	// ebpfDataFile holds the loaded-ebpfdata output and the CLI selection line.
 	ebpfDataFile = "networking/ebpf-data.txt"
-	// ebpfMapsDataFile holds the ingress_map/egress_map dumps; written only when
-	// such maps exist.
+	// ebpfMapsDataFile holds the dump-maps output for every listed map other than
+	// cp_ingress_map/cp_egress_map; written only when such maps exist.
 	ebpfMapsDataFile = "networking/ebpf-maps-data.txt"
 	// ebpfCPMapsDataFile holds the cp_ingress_map/cp_egress_map (cluster policy)
 	// dumps; written only when such maps exist.
@@ -30,15 +31,20 @@ const (
 	// cliSelectionLinePrefix begins the line recording the CLI selection outcome:
 	// which binary was chosen, or why none was. Always written.
 	cliSelectionLinePrefix = "*** network-policy CLI selection:"
-	// mapIDMarker begins each per-map dump section in the maps data files, and the
-	// ID line in loaded-ebpfdata output.
+	// mapIDMarker labels the ID line in loaded-ebpfdata output, and the ID in the
+	// "*** EBPF map data for Map ID: <id> ***" header that begins each per-map
+	// section in the maps data files.
 	mapIDMarker = "Map ID:"
 	// mapNameMarker begins the name line that precedes a map's ID line in
 	// loaded-ebpfdata output.
 	mapNameMarker = "Map Name:"
-	// mapDumpFailedLinePrefix begins the line written in place of a map's contents
-	// when its dump command failed.
+	// mapDumpFailedLinePrefix begins the line written after a map's header (and any
+	// partial output) when its dump command failed: a non-zero exit, a timeout, or
+	// an exec error.
 	mapDumpFailedLinePrefix = "*** failed to dump"
+	// mapDumpNoOutputLinePrefix begins the line written in place of a map's contents
+	// when its dump command exited 0 with no output.
+	mapDumpNoOutputLinePrefix = "*** no output from"
 	// cliExecFailedLinePrefix begins the line written when the chosen binary could not
 	// be executed (e.g. an SELinux denial on the Auto Mode agent), distinct from empty maps.
 	cliExecFailedLinePrefix = "*** failed to execute"
@@ -136,12 +142,18 @@ func networkPolicyEbpfInfo(acc *Accessor) error {
 	if err := acc.appendOutput(ebpfDataFile, loaded); err != nil {
 		return fmt.Errorf("failed to append output to %s: %w", ebpfDataFile, err)
 	}
+	return dumpNetworkPolicyMaps(acc, cliPath, string(loaded))
+}
 
-	maps, cpMaps := policyMapIDs(string(loaded))
-	// Logged so that a parser that stops matching the CLI output (zero policy maps
-	// out of many listed) is visible in the agent logs, not only as missing files.
+// dumpNetworkPolicyMaps dumps every map listed in the loaded-ebpfdata output: the
+// cluster-policy maps with dump-cp-maps into ebpfCPMapsDataFile, and every other
+// map with dump-maps into ebpfMapsDataFile.
+func dumpNetworkPolicyMaps(acc *Accessor, cliPath, loaded string) error {
+	maps, cpMaps := policyMapIDs(loaded)
+	// Logged so that how the listed maps were split between the two subcommands is
+	// visible in the agent logs, not only in the bundle files.
 	acc.logger.Info("network policy eBPF maps selected",
-		"listedMapIDs", strings.Count(string(loaded), mapIDMarker),
+		"listedMapIDs", strings.Count(loaded, mapIDMarker),
 		"dumpMaps", len(maps), "dumpCPMaps", len(cpMaps))
 	return errors.Join(
 		dumpMaps(acc, cliPath, "dump-maps", maps, ebpfMapsDataFile),
@@ -149,27 +161,53 @@ func networkPolicyEbpfInfo(acc *Accessor) error {
 	)
 }
 
-// dumpMaps dumps each map ID with the given na-cli subcommand into dest. The dump
-// is best-effort: one undumpable map (e.g. GC'd between enumerate and dump) must
-// not fail the whole bundle capture, but the failure is recorded in dest so it
-// is visible rather than silently missing.
+// dumpMaps dumps each map ID with the given na-cli subcommand into dest, one
+// header-led section per map. The dump is best-effort: a dump that fails (a
+// non-zero exit, e.g. the CLI crashing on a map layout it cannot decode, a
+// timeout, or an exec error) does not fail the bundle capture, but is logged and
+// recorded in dest as a mapDumpFailedLinePrefix line after any partial output.
+// A dump that exits 0 with no output (e.g. dump-cp-maps on the IPv6 CLI build,
+// which lacks it) is recorded as a mapDumpNoOutputLinePrefix line. Errors the CLI
+// reports on stdout while exiting 0 (e.g. for a map GC'd between enumerate and
+// dump) are written as the map's contents.
 func dumpMaps(acc *Accessor, cliPath, subcommand string, mapIDs []string, dest string) error {
 	var merr error
 	for _, mapID := range mapIDs {
 		merr = errors.Join(merr, acc.appendOutput(dest, []byte(fmt.Sprintf("*** EBPF map data for %s %s ***\n", mapIDMarker, mapID))))
-		if err := acc.CommandOutput([]string{cliPath, "ebpf", subcommand, mapID}, dest, CommandOptionsAppend|CommandOptionsNoStderr); err != nil {
-			acc.logger.Info("map dump failed", "mapID", mapID, "subcommand", subcommand, "error", err.Error())
-			merr = errors.Join(merr, acc.appendOutput(dest, []byte(fmt.Sprintf("%s %s %s: %v ***\n", mapDumpFailedLinePrefix, mapIDMarker, mapID, err))))
+		out, err := acc.Output(cliPath, "ebpf", subcommand, mapID)
+		switch {
+		case err != nil:
+			reason := dumpFailureReason(err)
+			acc.logger.Info("map dump failed", "mapID", mapID, "subcommand", subcommand, "error", reason)
+			merr = errors.Join(merr, acc.appendOutput(dest, out),
+				acc.appendOutput(dest, []byte(fmt.Sprintf("%s %s %s: %s ***\n", mapDumpFailedLinePrefix, mapIDMarker, mapID, reason))))
+		case len(out) == 0:
+			merr = errors.Join(merr, acc.appendOutput(dest, []byte(fmt.Sprintf("%s %s for %s %s ***\n", mapDumpNoOutputLinePrefix, subcommand, mapIDMarker, mapID))))
+		default:
+			merr = errors.Join(merr, acc.appendOutput(dest, out))
 		}
 	}
 	return merr
 }
 
-// policyMapIDs extracts, from loaded-ebpfdata output, the distinct IDs of the
-// maps that hold network policy, each lexically sorted so collection is
-// deterministic run-to-run. ingress_map/egress_map IDs are returned in maps and
-// cp_ingress_map/cp_egress_map IDs in cpMaps, because the two kinds decode with
-// different na-cli subcommands. Every other map is ignored.
+// dumpFailureReason is err followed by the first line of the command's stderr, if
+// any. A Go runtime crash prints a one-line reason and then a goroutine traceback,
+// which is left out.
+func dumpFailureReason(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if line, _, _ := strings.Cut(strings.TrimSpace(string(exitErr.Stderr)), "\n"); line != "" {
+			return fmt.Sprintf("%v: %s", err, line)
+		}
+	}
+	return err.Error()
+}
+
+// policyMapIDs extracts the distinct map IDs from loaded-ebpfdata output, split by
+// the na-cli subcommand that decodes them: cp_ingress_map/cp_egress_map IDs are
+// returned in cpMaps (dump-cp-maps), and every other ID, named or not, in maps
+// (dump-maps). Each list is lexically sorted so collection is deterministic
+// run-to-run.
 //
 // A "Map Name:" line names the "Map ID:" line that follows it.
 func policyMapIDs(loaded string) (maps, cpMaps []string) {
@@ -190,15 +228,13 @@ func policyMapIDs(loaded string) (maps, cpMaps []string) {
 		if id == "" || seen[id] {
 			continue
 		}
+		seen[id] = true
 		switch mapName {
-		case "ingress_map", "egress_map":
-			maps = append(maps, id)
 		case "cp_ingress_map", "cp_egress_map":
 			cpMaps = append(cpMaps, id)
 		default:
-			continue
+			maps = append(maps, id)
 		}
-		seen[id] = true
 	}
 	sort.Strings(maps)
 	sort.Strings(cpMaps)
