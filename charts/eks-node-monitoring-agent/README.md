@@ -95,6 +95,7 @@ The following table lists the configurable parameters for this chart and their d
 |-----|------|---------|-------------|
 | dcgmAgent.affinity | object | see [`values.yaml`](./values.yaml) | Map of dcgm pod affinities |
 | dcgmAgent.enabled | bool | `true` | Deploy the bundled dcgm-server DaemonSet |
+| dcgmAgent.env | list | `[]` | Additional environment variables for the dcgm-server container, appended after the NVIDIA_* variables the chart sets. |
 | dcgmAgent.image.account | string | `"602401143452"` | ECR repository account number for the dcgm-exporter. Only used when a tag is set. |
 | dcgmAgent.image.containerRegistry | string | `""` | Full container registry URL override (e.g., 602401143452.dkr.ecr.us-west-2.amazonaws.com). When set, this takes precedence over account/endpoint/region/domain fields. Only used when a tag is set. |
 | dcgmAgent.image.domain | string | `"amazonaws.com"` | ECR repository domain for the dcgm-exporter. Only used when a tag is set. |

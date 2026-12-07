@@ -583,6 +583,8 @@ spec:
               value: compute,utility,compat32
             - name: NVIDIA_DISABLE_REQUIRE
               value: "true"
+            - name: DCGM_ENABLE_INJECTION_APIS
+              value: "1"
           ports:
           - containerPort: 5555
             hostPort: 5555
