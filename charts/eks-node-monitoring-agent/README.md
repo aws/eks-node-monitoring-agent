@@ -140,8 +140,12 @@ The following table lists the configurable parameters for this chart and their d
 | nodeAgent.securityContext | object | `{"capabilities":{"add":["NET_ADMIN"]},"privileged":true}` | Container Security context for the eks-node-monitoring-agent |
 | nodeAgent.telemetry.enabled | bool | `false` | EXPERIMENTAL: Send node telemetry (agent metrics and insights) to the telemetry API. Requires the default fullnameOverride, eks-node-monitoring-agent. |
 | nodeAgent.telemetry.notReporting.afterFailedIntervals | int | `2` | How many failed scrapes in a row it takes for a target to be reported as not reporting. |
-| nodeAgent.telemetry.report.interval | string | `"5m"` | How often the agent sends a telemetry report. |
-| nodeAgent.telemetry.targetDefaults.expected | string | `"onceSeen"` | Defaults to apply across all configured targets where the corresponding field is omitted. onceSeen: a target is not included in the report until it has been observed at least once. |
+| nodeAgent.telemetry.report.interval | string | `"5m"` | How often the agent sends a telemetry report. Must be between 5m and 10m. |
+| nodeAgent.telemetry.targetDefaults.expected | string | `"onceSeen"` | Default for when a target is expected to be reachable, for targets that don't set their own. onceSeen: a target is not included in the report until it has been observed at least once. |
+| nodeAgent.telemetry.targetDefaults.maxBytes | string | `"1Mi"` | Default size limit for a scrape response, for targets that don't set their own. Must be at least 1Ki. |
+| nodeAgent.telemetry.targetDefaults.maxSeries | int | `50` | Default limit on the series sent per metric, for targets and metrics that don't set their own. Must be between 1 and 50. |
+| nodeAgent.telemetry.targetDefaults.path | string | `"/metrics"` | Default HTTP path to scrape, for targets that don't set their own. |
+| nodeAgent.telemetry.targetDefaults.timeout | string | `"2s"` | Default scrape timeout, for targets that don't set their own. Must be between 1s and 30s. |
 | nodeAgent.telemetry.targets | list | see [`values.yaml`](./values.yaml) | Node-local agents to scrape and the metrics to send from each. |
 | nodeAgent.tolerations | list | `[{"operator":"Exists"}]` | Deployment tolerations for the eks-node-monitoring-agent |
 | serviceAccount.annotations | object | `{}` | Annotations applied to the service account |

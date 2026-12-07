@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 
 	"github.com/aws/eks-node-monitoring-agent/pkg/nodetelemetry"
@@ -146,15 +147,16 @@ func TestManager_LogsAPIRegistrationChanges(t *testing.T) {
 	}, msgs, "logged once when it goes missing and once when it comes back; a transport error changes nothing")
 }
 
-func TestResolveMetrics_CapsMaxSeriesAtTheAPILimit(t *testing.T) {
-	got := map[string]int{}
-	for _, m := range resolveMetrics([]config.MetricSpec{
-		{Name: "small", MaxSeries: 10},
-		{Name: "huge", MaxSeries: 500},
-		{Name: "default"},
-	}, config.DefaultMaxSeries) {
-		got[m.Name] = m.MaxSeries
-	}
-	assert.Equal(t, map[string]int{"small": 10, "huge": nodetelemetry.MaxPointsPerMetric, "default": config.DefaultMaxSeries}, got)
-	assert.Equal(t, nodetelemetry.MaxPointsPerMetric, resolveMetrics([]config.MetricSpec{{Name: "m"}}, 200)[0].MaxSeries, "a target default above the limit is capped too")
+func TestBuildCollectors_WaitsForTheLongestTimeout(t *testing.T) {
+	endpoint := config.TargetEndpoint{Address: "127.0.0.1", Port: 1}
+	cfg := &config.Config{Enabled: true, Targets: []config.Target{
+		{Component: "a", Endpoint: &endpoint},
+		{Component: "b", Endpoint: &endpoint, TargetSettings: config.TargetSettings{Timeout: &metav1.Duration{Duration: 7 * time.Second}}},
+		{Component: "c", Endpoint: &endpoint},
+	}}
+	require.NoError(t, cfg.Validate())
+	collectors, wait := BuildCollectors(cfg, logr.Discard())
+	assert.Len(t, collectors, 3)
+	assert.Equal(t, 7*time.Second+scrapeWaitSlack, wait)
+	assert.Less(t, config.MaxTargetTimeout+scrapeWaitSlack, config.MinReportInterval, "the longest wait allowed fits in the shortest interval")
 }

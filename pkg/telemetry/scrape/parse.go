@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	dto "github.com/prometheus/client_model/go"
@@ -37,13 +38,16 @@ type Parsed struct {
 	Series map[string][]Series
 	// Insights are the active eks_insight points, if eks_insight is allowlisted.
 	Insights []nodetelemetry.Insight
+	// TypeMismatches are the types exposed for allowlisted metrics that were left
+	// out because they're configured as another type, by metric name.
+	TypeMismatches map[string]string
 	// SawIdentity is whether the identity metric was in the response.
 	SawIdentity bool
 }
 
 // Parse decodes a Prometheus exposition body of the given Content-Type, keeping
 // only allowlisted metrics. It fails if the body is larger than maxBytes.
-func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpec, maxBytes int64, identity string) (Parsed, error) {
+func Parse(contentType string, body io.Reader, allow map[string]config.ResolvedMetric, maxBytes int64, identity string) (Parsed, error) {
 	format := expfmt.ResponseFormat(http.Header{"Content-Type": {contentType}})
 	if format.FormatType() == expfmt.TypeUnknown {
 		format = expfmt.NewFormat(expfmt.TypeTextPlain)
@@ -55,7 +59,7 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 	} else {
 		dec = expfmt.NewDecoder(limited, format)
 	}
-	res := Parsed{Series: map[string][]Series{}}
+	res := Parsed{Series: map[string][]Series{}, TypeMismatches: map[string]string{}}
 	for {
 		var metricFamily dto.MetricFamily
 		err := dec.Decode(&metricFamily)
@@ -79,11 +83,13 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 		case name == nodetelemetry.MetricEksNotReporting:
 			// NMA reports a component's not-reporting status itself: reports of this
 			// from target agents are deliberately not handled.
+		case !typeMatches(spec.Type, metricFamily.GetType()):
+			res.TypeMismatches[name] = strings.ToLower(metricFamily.GetType().String())
 		default:
 			var series []Series
 			sent := map[string]bool{}
 			for _, metric := range metricFamily.Metric {
-				if metricValue, ok := value(&metricFamily, metric); ok {
+				if metricValue, ok := value(metric); ok {
 					metricLabels := labels(metric)
 					sent[seriesKey("", kept(metricLabels, spec.Labels))] = true
 					series = append(series, Series{Labels: metricLabels, Value: metricValue})
@@ -102,7 +108,7 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 func insights(metricFamily *dto.MetricFamily) []nodetelemetry.Insight {
 	var out []nodetelemetry.Insight
 	for _, metric := range metricFamily.Metric {
-		if metricValue, ok := value(metricFamily, metric); !ok || metricValue != 1 {
+		if metricValue, ok := value(metric); !ok || metricValue != 1 {
 			continue
 		}
 		insight := nodetelemetry.Insight{Resources: map[string]string{}}
@@ -123,14 +129,30 @@ func insights(metricFamily *dto.MetricFamily) []nodetelemetry.Insight {
 	return out
 }
 
-func value(metricFamily *dto.MetricFamily, metric *dto.Metric) (float64, bool) {
-	switch metricFamily.GetType() {
-	case dto.MetricType_GAUGE:
-		return metric.GetGauge().GetValue(), metric.Gauge != nil
-	case dto.MetricType_COUNTER:
-		return metric.GetCounter().GetValue(), metric.Counter != nil
+// typeMatches is whether a metric can be sent as its configured type. One
+// exposed without a type is taken to be what it's configured as, if it's configured
+// for an accepted type.
+func typeMatches(configured config.MetricType, exposed dto.MetricType) bool {
+	switch exposed {
 	case dto.MetricType_UNTYPED:
-		return metric.GetUntyped().GetValue(), metric.Untyped != nil
+		return slices.Contains([]config.MetricType{config.MetricTypeGauge, config.MetricTypeCounter}, configured)
+	case dto.MetricType_GAUGE:
+		return configured == config.MetricTypeGauge
+	case dto.MetricType_COUNTER:
+		return configured == config.MetricTypeCounter
+	}
+	return false
+}
+
+// value is a metric's single value.
+func value(metric *dto.Metric) (float64, bool) {
+	switch {
+	case metric.Gauge != nil:
+		return metric.Gauge.GetValue(), true
+	case metric.Counter != nil:
+		return metric.Counter.GetValue(), true
+	case metric.Untyped != nil:
+		return metric.Untyped.GetValue(), true
 	}
 	return 0, false
 }
