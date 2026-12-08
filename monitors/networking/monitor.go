@@ -281,7 +281,7 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 	}
 
 	for _, handler := range []interface{ Start(context.Context) error }{
-		util.NewChannelHandler(ethtoolTickHandler(mgr, readEthtoolStats), util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
+		util.NewChannelHandler(ethtoolTickHandler(mgr, readEthtoolStats), util.TimeTickWithJitterContext(ctx, reasons.AllowanceExceededCheckInterval)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPRulesAndRoutes(ctx) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPTables() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleInterfaces() }, util.TimeTickWithJitterContext(ctx, interfaceMonitorPeriod)),
@@ -595,12 +595,6 @@ const (
 	PPSExceeded          = "pps_allowance_exceeded"
 )
 
-// ethtoolWarningReNotifyInterval is how often the allowance-exceeded Warnings
-// may be reported for an interface. Every NMA Warning on a node shares one
-// client-go spam-filter bucket, so reporting every tick (interfaceMonitorPeriod)
-// would crowd out other Warning events.
-const ethtoolWarningReNotifyInterval = 30 * time.Minute
-
 type ethtoolMonitor struct {
 	statExceededCache map[compoundStatKey]*statTracker
 	// notified rate-limits the allowance-exceeded Warnings per interface. It
@@ -698,7 +692,7 @@ func readEthtoolStats() (_ map[string]map[string]int, merr error) {
 
 // checkEthtool checks whether the allowance exceeded metrics from ethtool are
 // breached at an unhealthy rate.
-// Warnings are reported at most once per ethtoolWarningReNotifyInterval for
+// Warnings are reported at most once per reasons.AllowanceExceededReNotifyInterval for
 // each interface; all stats exceeded on the reporting tick are included.
 func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int) (merr error) {
 	now := m.now()
@@ -744,7 +738,7 @@ func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int
 	// only record a sent notification so a failed Notify is retried next tick.
 	if sent {
 		if !tracked {
-			tracker = renotify.New[struct{}](ethtoolWarningReNotifyInterval)
+			tracker = renotify.New[struct{}](reasons.AllowanceExceededReNotifyInterval)
 			m.notified[interfaceName] = tracker
 		}
 		tracker.Notified(struct{}{}, now)
