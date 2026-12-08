@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/eks-node-monitoring-agent/api/v1alpha1"
+	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/util/captureguard"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -349,7 +352,10 @@ func TestHandleLogCapture_BlockedCollectorCompletesWithTimeout(t *testing.T) {
 	}
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- c.handleLogCapture(context.Background(), nd) }()
+	go func() {
+		_, err := c.handleLogCapture(context.Background(), nd)
+		errCh <- err
+	}()
 
 	select {
 	case err := <-errCh:
@@ -578,4 +584,189 @@ func TestGetInformerWithRetry_ReturnsLastErrorWhenContextDone(t *testing.T) {
 	_, err := getInformerWithRetry(ctx, logr.Discard(), getter, time.Millisecond)
 
 	require.ErrorContains(t, err, "i/o timeout")
+}
+
+// newLogCaptureFixture returns a controller with its own guard and a
+// NodeDiagnostic with a log capture saved to the node.
+func newLogCaptureFixture(t *testing.T, timeout time.Duration, collectCalls *atomic.Int32) (*nodeDiagnosticController, *v1alpha1.NodeDiagnostic) {
+	t.Helper()
+	hostRoot := t.TempDir()
+	t.Setenv(config.HOST_ROOT_ENV, hostRoot)
+	require.NoError(t, os.MkdirAll(filepath.Join(hostRoot, "var/log/support"), 0o700))
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.SchemeBuilder.AddToScheme(scheme))
+	nd := &v1alpha1.NodeDiagnostic{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-node", Generation: 1},
+		Spec: v1alpha1.NodeDiagnosticSpec{
+			LogCapture: &v1alpha1.LogCapture{
+				UploadDestination: "node",
+				Categories:        []v1alpha1.LogCategory{v1alpha1.LogCategoryAll},
+			},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(nd).
+		WithStatusSubresource(&v1alpha1.NodeDiagnostic{}).
+		Build()
+	c := &nodeDiagnosticController{
+		kubeClient:        fakeClient,
+		nodeName:          "test-node",
+		logCaptureTimeout: timeout,
+		guard:             &captureguard.Guard{},
+		collectFunc: func(ctx context.Context, _ []v1alpha1.LogCategory) (io.Reader, int, error) {
+			collectCalls.Add(1)
+			return strings.NewReader("archive"), 0, nil
+		},
+	}
+	return c, nd
+}
+
+func TestHandleLogCapture_GuardHeldShorterThanTimeout_Requeues(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	require.True(t, c.guard.TryAcquire())
+
+	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
+
+	require.NoError(t, err)
+	assert.Equal(t, guardBusyRetryInterval, requeueAfter)
+	status := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog)
+	require.NotNil(t, status)
+	assert.NotNil(t, status.State.Running)
+	assert.Nil(t, status.State.Completed, "a waiting NodeDiagnostic must not be failed")
+	assert.Zero(t, calls.Load())
+}
+
+func TestHandleLogCapture_GuardHeldLongerThanTimeout_Fails(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, 20*time.Millisecond, &calls)
+	require.True(t, c.guard.TryAcquire())
+	time.Sleep(50 * time.Millisecond)
+
+	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
+
+	require.NoError(t, err)
+	assert.Zero(t, requeueAfter)
+	status := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog)
+	require.NotNil(t, status)
+	require.NotNil(t, status.State.Completed)
+	assert.Equal(t, v1alpha1.CaptureStateFailure, status.State.Completed.Reason)
+	assert.Contains(t, status.State.Completed.Message, "blocked on host I/O")
+	assert.Contains(t, status.State.Completed.Message, "not starting another until it does")
+	assert.Zero(t, calls.Load())
+}
+
+func TestHandleLogCapture_RunsAfterGuardIsReleased(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	require.True(t, c.guard.TryAcquire())
+	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
+	require.NoError(t, err)
+	require.Equal(t, guardBusyRetryInterval, requeueAfter)
+
+	c.guard.Release()
+	requeueAfter, err = c.handleLogCapture(context.Background(), nd)
+
+	require.NoError(t, err)
+	assert.Zero(t, requeueAfter)
+	assert.Equal(t, int32(1), calls.Load())
+	status := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog)
+	require.NotNil(t, status)
+	require.NotNil(t, status.State.Completed)
+	assert.Equal(t, v1alpha1.CaptureStateSuccess, status.State.Completed.Reason)
+	assert.Zero(t, c.waitingGeneration, "waiting state must be cleared once the collection starts")
+}
+
+// Status timestamps have one second precision, so this sleeps just over a
+// second rather than adding a clock hook to production code.
+func TestHandleLogCapture_StartedAtIsKeptAcrossRetries(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	require.True(t, c.guard.TryAcquire())
+
+	_, err := c.handleLogCapture(context.Background(), nd)
+	require.NoError(t, err)
+	first := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog).State.Running.StartedAt
+
+	time.Sleep(1100 * time.Millisecond)
+	_, err = c.handleLogCapture(context.Background(), nd)
+	require.NoError(t, err)
+	second := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog).State.Running.StartedAt
+
+	assert.True(t, first.Equal(&second), "StartedAt changed from %s to %s", first, second)
+}
+
+func TestHandleLogCapture_NewGenerationRestartsClock(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	require.True(t, c.guard.TryAcquire())
+	_, err := c.handleLogCapture(context.Background(), nd)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), c.waitingGeneration)
+
+	nd.Generation = 2
+	c.waitingStartedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+	_, err = c.handleLogCapture(context.Background(), nd)
+	require.NoError(t, err)
+
+	started := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog).State.Running.StartedAt
+	assert.WithinDuration(t, time.Now(), started.Time, time.Minute)
+	assert.Equal(t, int64(2), c.waitingGeneration)
+}
+
+func TestReconcile_GuardBusy_RequeuesAfterRetryInterval(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	require.True(t, c.guard.TryAcquire())
+
+	result, err := c.Reconcile(context.Background(), nd)
+
+	require.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: guardBusyRetryInterval}, result)
+}
+
+func TestReconcile_GuardBusy_PacketCaptureIsNotRerunByRequeue(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	nd.Spec.PacketCapture = &v1alpha1.PacketCapture{
+		Mode:     v1alpha1.ModeTcpdump,
+		Duration: "30s",
+		Upload: v1alpha1.PacketCaptureUpload{
+			URL:    "https://example.com",
+			Fields: map[string]string{"key": "test"},
+		},
+	}
+	require.NoError(t, c.kubeClient.Update(context.Background(), nd))
+	var packetCalls atomic.Int32
+	c.captureFunc = func(ctx context.Context, nd *v1alpha1.NodeDiagnostic, captureID string) ([]error, error) {
+		packetCalls.Add(1)
+		return nil, nil
+	}
+	require.True(t, c.guard.TryAcquire())
+
+	for i := 0; i < 2; i++ {
+		result, err := c.Reconcile(context.Background(), nd)
+		require.NoError(t, err)
+		assert.Equal(t, guardBusyRetryInterval, result.RequeueAfter)
+	}
+
+	assert.Equal(t, int32(1), packetCalls.Load())
+}
+
+func TestHandleLogCapture_OtherCollectError_FailsWithoutRequeue(t *testing.T) {
+	var calls atomic.Int32
+	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
+	c.collectFunc = func(ctx context.Context, _ []v1alpha1.LogCategory) (io.Reader, int, error) {
+		return nil, 0, fmt.Errorf("disk on fire")
+	}
+
+	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
+
+	require.NoError(t, err)
+	assert.Zero(t, requeueAfter)
+	status := nd.Status.GetCaptureStatus(v1alpha1.CaptureTypeLog)
+	require.NotNil(t, status.State.Completed)
+	assert.Equal(t, v1alpha1.CaptureStateFailure, status.State.Completed.Reason)
+	assert.Contains(t, status.State.Completed.Message, "disk on fire")
 }
