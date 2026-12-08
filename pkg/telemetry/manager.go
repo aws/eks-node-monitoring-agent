@@ -254,24 +254,12 @@ func BuildCollectors(cfg *config.Config, logger logr.Logger) ([]scrape.Collector
 			Timeout:           settings.Timeout,
 			MaxBytes:          settings.MaxBytes,
 			Identity:          identity,
-			Metrics:           resolveMetrics(target.Metrics, settings.MaxSeries),
+			Metrics:           settings.Metrics,
 			NotReportingAfter: cfg.NotReportingThreshold(),
 			OnceSeen:          settings.Expected == config.ExpectedOnceSeen,
 			Logger:            logger,
 		}))
 		wait = max(wait, settings.Timeout)
 	}
-	return out, wait + time.Second
-}
-
-// resolveMetrics fills in each metric's MaxSeries from the target's resolved
-// default, capped at the extension's per-metric point limit (each series that's
-// sent is one point per report).
-func resolveMetrics(specs []config.MetricSpec, targetMaxSeries int) []config.MetricSpec {
-	out := make([]config.MetricSpec, 0, len(specs))
-	for _, spec := range specs {
-		spec.MaxSeries = min(cmp.Or(spec.MaxSeries, targetMaxSeries), nodetelemetry.MaxPointsPerMetric)
-		out = append(out, spec)
-	}
-	return out
+	return out, wait + config.ScrapeWaitSlack
 }

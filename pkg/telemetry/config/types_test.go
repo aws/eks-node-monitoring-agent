@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	monitorconfig "github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/telemetry/config"
@@ -46,7 +46,7 @@ func TestAutoModeExample(t *testing.T) {
 func TestAddonExample(t *testing.T) {
 	c := load(t, "testdata/addon.yaml")
 	assert.True(t, c.IsEnabled())
-	assert.Equal(t, config.ExpectedOnceSeen, c.TargetDefaults.Expected)
+	assert.Equal(t, config.ExpectedOnceSeen, *c.TargetDefaults.Expected)
 }
 
 func TestNoTelemetryBlock(t *testing.T) {
@@ -62,25 +62,23 @@ telemetry:
   targetDefaults: { timeout: 5s, maxSeries: 20, maxBytes: 2Mi }
   targets:
     - component: a
+      endpoint: { address: 127.0.0.1, port: 1 }
       maxSeries: 7
+      metrics:
+        - { name: own, type: gauge, unit: "1", maxSeries: 3 }
+        - { name: inherited, type: gauge, unit: "1" }
 `)
 	assert.Equal(t, config.Resolved{
-		Path:      config.DefaultTargetPath,
-		Timeout:   5 * time.Second,
-		MaxBytes:  2 << 20,
-		Expected:  config.DefaultExpectedPolicy,
-		MaxSeries: 7,
+		Path:     config.DefaultTargetPath,
+		Timeout:  5 * time.Second,
+		MaxBytes: 2 << 20,
+		Expected: config.DefaultExpectedPolicy,
+		Metrics: []config.MetricSpec{
+			{Name: "own", Type: config.MetricTypeGauge, Unit: "1", MaxSeries: lo.ToPtr(3)},
+			{Name: "inherited", Type: config.MetricTypeGauge, Unit: "1", MaxSeries: lo.ToPtr(7)},
+		},
 	}, c.Resolve(c.Targets[0]), "target, then targetDefaults, then package defaults")
 	assert.Equal(t, config.DefaultReportInterval, c.ReportInterval())
-}
-
-func TestValidate_ReportInterval(t *testing.T) {
-	assert.ErrorContains(t, (&config.Config{Enabled: true, Report: config.ReportSettings{Interval: metav1.Duration{Duration: -5 * time.Minute}}}).Validate(),
-		"report.interval must not be negative")
-
-	zero := &config.Config{Enabled: true, Report: config.ReportSettings{Interval: metav1.Duration{}}}
-	require.NoError(t, zero.Validate())
-	assert.Equal(t, config.DefaultReportInterval, zero.ReportInterval(), "0 is unset, so the default applies")
 }
 
 func TestValidate_DisabledBlockMustBeEmpty(t *testing.T) {

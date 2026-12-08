@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -49,8 +50,8 @@ func newCollector(t *testing.T, tg *target, mutate func(*HTTPConfig)) *HTTPColle
 		Timeout:  time.Second,
 		MaxBytes: 1 << 20,
 		Metrics: []config.MetricSpec{
-			{Name: "depth", Type: config.MetricTypeGauge, Unit: "1", Labels: []string{"api"}, Aggregate: "max", MaxSeries: 50},
-			{Name: "errors_total", Type: config.MetricTypeCounter, Unit: "1", Labels: []string{"api"}, MaxSeries: 50},
+			{Name: "depth", Type: config.MetricTypeGauge, Unit: "1", Labels: []string{"api"}, Aggregate: "max", MaxSeries: lo.ToPtr(50)},
+			{Name: "errors_total", Type: config.MetricTypeCounter, Unit: "1", Labels: []string{"api"}, MaxSeries: lo.ToPtr(50)},
 		},
 		NotReportingAfter: 2,
 	}

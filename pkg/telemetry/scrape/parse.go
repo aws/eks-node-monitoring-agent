@@ -92,7 +92,7 @@ func Parse(contentType string, body io.Reader, allow map[string]config.MetricSpe
 			// MaxSeries caps the series that are sent: source series that differ only
 			// in labels outside the allowlist are combined into one, so they count once.
 			// TODO: count metrics dropped for exceeding MaxSeries.
-			if len(series) > 0 && len(sent) <= spec.MaxSeries {
+			if len(series) > 0 && len(sent) <= spec.GetMaxSeries() {
 				res.Series[name] = series
 			}
 		}

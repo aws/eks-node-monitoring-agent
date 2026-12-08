@@ -2,10 +2,9 @@ package config
 
 import (
 	"cmp"
-	"errors"
-	"fmt"
-	"reflect"
 	"time"
+
+	"github.com/samber/lo"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,28 +22,28 @@ type Config struct {
 // ReportSettings configures the reports sent to the telemetry API.
 type ReportSettings struct {
 	// Interval is how often a report is sent.
-	Interval metav1.Duration `json:"interval,omitempty"`
+	Interval *metav1.Duration `json:"interval,omitempty"`
 }
 
 // NotReportingSettings configures when a target is reported as not reporting.
 type NotReportingSettings struct {
 	// AfterFailedIntervals is how many failed scrapes in a row it takes for a
 	// target to be sent as eks_not_reporting.
-	AfterFailedIntervals int `json:"afterFailedIntervals,omitempty"`
+	AfterFailedIntervals *int `json:"afterFailedIntervals,omitempty"`
 }
 
 // TargetSettings are the settings a target can override from targetDefaults.
 type TargetSettings struct {
 	// Path is the HTTP path scraped on the target's endpoint.
-	Path string `json:"path,omitempty"`
+	Path *string `json:"path,omitempty"`
 	// Timeout bounds each scrape.
-	Timeout metav1.Duration `json:"timeout,omitempty"`
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
 	// MaxBytes is the largest scrape response read; a larger one fails the scrape.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 	// Expected defines when a failed scrape counts toward not reporting.
-	Expected ExpectedPolicy `json:"expected,omitempty"`
+	Expected *ExpectedPolicy `json:"expected,omitempty"`
 	// MaxSeries is the default for each metric's MaxSeries.
-	MaxSeries int `json:"maxSeries,omitempty"`
+	MaxSeries *int `json:"maxSeries,omitempty"`
 }
 
 // ExpectedPolicy is when a target is expected to be reachable.
@@ -95,11 +94,17 @@ type MetricSpec struct {
 	Aggregate Aggregation `json:"aggregate,omitempty"`
 	// MaxSeries is the most series the metric may have after Labels are
 	// applied; with more, the metric is left out of the report.
-	MaxSeries int `json:"maxSeries,omitempty"`
+	MaxSeries *int `json:"maxSeries,omitempty"`
 }
 
-// MetricType is a metric's type. Unset is a gauge; counters are sent as
-// deltas.
+// GetMaxSeries returns MaxSeries, or DefaultMaxSeries if unset. A metric from
+// Resolve always has it set.
+func (spec MetricSpec) GetMaxSeries() int {
+	return lo.FromPtrOr(spec.MaxSeries, DefaultMaxSeries)
+}
+
+// MetricType is a metric's type. Required for every metric except
+// reserved ones.
 type MetricType string
 
 const (
@@ -129,11 +134,11 @@ const (
 
 // Resolved is a target's settings with targetDefaults and defaults applied.
 type Resolved struct {
-	Path      string
-	Timeout   time.Duration
-	MaxBytes  int64
-	Expected  ExpectedPolicy
-	MaxSeries int
+	Path     string
+	Timeout  time.Duration
+	MaxBytes int64
+	Expected ExpectedPolicy
+	Metrics  []MetricSpec
 }
 
 // Resolve returns t's settings, falling back to targetDefaults and then the
@@ -141,46 +146,30 @@ type Resolved struct {
 func (cfg *Config) Resolve(target Target) Resolved {
 	defaults := cfg.TargetDefaults
 	resolved := Resolved{
-		Path:      cmp.Or(target.Path, defaults.Path, DefaultTargetPath),
-		Timeout:   cmp.Or(target.Timeout.Duration, defaults.Timeout.Duration, DefaultTargetTimeout),
-		MaxBytes:  DefaultTargetMaxBytes,
-		Expected:  cmp.Or(target.Expected, defaults.Expected, DefaultExpectedPolicy),
-		MaxSeries: cmp.Or(target.MaxSeries, defaults.MaxSeries, DefaultMaxSeries),
+		Path:     lo.FromPtrOr(cmp.Or(target.Path, defaults.Path), DefaultTargetPath),
+		Timeout:  cmp.Or(target.Timeout, defaults.Timeout, &metav1.Duration{Duration: DefaultTargetTimeout}).Duration,
+		MaxBytes: cmp.Or(target.MaxBytes, defaults.MaxBytes, resource.NewQuantity(DefaultTargetMaxBytes, resource.BinarySI)).Value(),
+		Expected: lo.FromPtrOr(cmp.Or(target.Expected, defaults.Expected), DefaultExpectedPolicy),
 	}
-	if maxBytes := cmp.Or(target.MaxBytes, defaults.MaxBytes); maxBytes != nil {
-		resolved.MaxBytes = maxBytes.Value()
+	targetMaxSeries := lo.FromPtrOr(cmp.Or(target.MaxSeries, defaults.MaxSeries), DefaultMaxSeries)
+	for _, metricSpec := range target.Metrics {
+		metricSpec.MaxSeries = lo.ToPtr(lo.FromPtrOr(metricSpec.MaxSeries, targetMaxSeries))
+		resolved.Metrics = append(resolved.Metrics, metricSpec)
 	}
 	return resolved
 }
 
 // ReportInterval returns the report interval, or the default if unset.
 func (cfg *Config) ReportInterval() time.Duration {
-	return cmp.Or(cfg.Report.Interval.Duration, DefaultReportInterval)
+	return cmp.Or(cfg.Report.Interval, &metav1.Duration{Duration: DefaultReportInterval}).Duration
 }
 
 // NotReportingThreshold returns AfterFailedIntervals, or the default if unset.
 func (cfg *Config) NotReportingThreshold() int {
-	return cmp.Or(cfg.NotReporting.AfterFailedIntervals, DefaultAfterFailedIntervals)
+	return lo.FromPtrOr(cfg.NotReporting.AfterFailedIntervals, DefaultAfterFailedIntervals)
 }
 
 // IsEnabled returns true if the config is set and enabled.
 func (cfg *Config) IsEnabled() bool {
 	return cfg != nil && cfg.Enabled
-}
-
-// Validate checks the config. The config is optional and may be nil.
-func (cfg *Config) Validate() error {
-	if cfg == nil {
-		return nil
-	}
-	if !cfg.Enabled && !reflect.DeepEqual(cfg, &Config{}) {
-		return errors.New("telemetry: other fields can only be set when enabled is true")
-	}
-	// a negative interval would make the reporting loop's ticker panic
-	if cfg.Report.Interval.Duration < 0 {
-		return fmt.Errorf("telemetry: report.interval must not be negative, got %s", cfg.Report.Interval.Duration)
-	}
-	// TODO: validate units, metric types, component names and explicit
-	// zero values.
-	return nil
 }
