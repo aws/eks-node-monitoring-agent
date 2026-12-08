@@ -25,6 +25,7 @@ import (
 	"github.com/aws/eks-node-monitoring-agent/monitors/networking/iptables"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/observer"
+	"github.com/aws/eks-node-monitoring-agent/pkg/reasons"
 )
 
 type mockManager struct {
@@ -512,7 +513,7 @@ func TestNetworkingPeriodic(t *testing.T) {
 		spike("ens6")
 		assert.Equal(t, []string{"BandwidthInExceeded"}, drain(), "other interfaces are rate-limited independently")
 
-		now = now.Add(ethtoolWarningReNotifyInterval)
+		now = now.Add(reasons.AllowanceExceededReNotifyInterval)
 		spike("ens5")
 		assert.Equal(t, []string{"BandwidthInExceeded"}, drain(), "spike after the re-notify interval should be reported")
 	})
@@ -1480,4 +1481,18 @@ func TestHandleIPRulesAndRoutesRecheck(t *testing.T) {
 		assert.Equal(t, 1, calls)
 		assert.Empty(t, conditions)
 	})
+}
+
+// TestStatReasonsAreAllowanceExceeded keeps reasons.AllowanceExceeded, which
+// the e2e suite relies on, in step with what checkEthtool reports.
+func TestStatReasonsAreAllowanceExceeded(t *testing.T) {
+	var got []string
+	for _, r := range statReasons {
+		got = append(got, r.Template())
+	}
+	var want []string
+	for _, r := range reasons.AllowanceExceeded {
+		want = append(want, r.Template())
+	}
+	assert.ElementsMatch(t, want, got)
 }
