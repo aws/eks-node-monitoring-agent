@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -190,37 +191,59 @@ func TestAccessorCopyDirSucceedsWhenLive(t *testing.T) {
 }
 
 // A copy cancelled mid-stream stops at a read boundary rather than running to the
-// end of a large source. Cancellation is driven from the source itself so the
-// assertions always run: a time based cancel would let a fast machine finish the
-// copy first and pass without testing anything.
+// end of the source. The source is a FIFO the test writes into, so the copy can
+// only advance when the test supplies data: the test hands over one chunk, waits
+// until that chunk reaches the destination, cancels, and only then writes one
+// more byte. The copy is therefore always still in progress when the context
+// is cancelled. Watching a regular file's copy from another goroutine instead
+// lets a fast or single-CPU host finish the copy before the watcher runs.
 func TestAccessorCopyFileCancelledMidStream(t *testing.T) {
-	const size = 4 << 20 // several io.Copy chunks
-	src := filepath.Join(t.TempDir(), "big.log")
-	require.NoError(t, os.WriteFile(src, make([]byte, size), 0o644))
+	const chunk = 64 << 10
+	src := filepath.Join(t.TempDir(), "stream.log")
+	require.NoError(t, syscall.Mkfifo(src, 0o644))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dest := t.TempDir()
+	dstPath := filepath.Join(dest, "stream.log")
 	acc, err := collect.NewAccessor(ctx, collect.Config{Root: "/", Destination: dest})
 	require.NoError(t, err)
 
-	// cancel once the copy is demonstrably under way, using the destination file
-	// as the signal so this cannot race the copy to completion.
-	go func() {
-		for {
-			if info, err := os.Stat(filepath.Join(dest, "big.log")); err == nil && info.Size() > 0 {
-				cancel()
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
+	copyErr := make(chan error, 1)
+	go func() { copyErr <- acc.CopyFile(src, "stream.log") }()
 
-	err = acc.CopyFile(src, "big.log")
+	// opening the write end blocks until CopyFile has opened the read end.
+	w, err := os.OpenFile(src, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	// closing the writer is what would give the copy EOF; it stays open until the
+	// copy has returned, so a nil error cannot come from reaching the end.
+	defer w.Close()
+
+	_, err = w.Write(make([]byte, chunk))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		info, err := os.Stat(dstPath)
+		return err == nil && info.Size() == chunk
+	}, 10*time.Second, time.Millisecond, "the first chunk must reach the destination")
+
+	// the copy is now blocked reading the FIFO for more data, or about to. One more
+	// byte wakes a blocked read, and the context check before the following read
+	// stops the copy. If the copy reached that check first it has already returned
+	// and closed the read end, so the write fails with EPIPE, which is also fine.
+	cancel()
+	if _, err := w.Write([]byte{0}); err != nil {
+		require.ErrorIs(t, err, syscall.EPIPE)
+	}
+
+	select {
+	case err = <-copyErr:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled copy must return without waiting for the end of the source")
+	}
 	require.ErrorIs(t, err, context.Canceled, "a cancelled copy must report cancellation")
 
-	info, statErr := os.Stat(filepath.Join(dest, "big.log"))
-	require.NoError(t, statErr)
-	assert.Less(t, info.Size(), int64(size),
-		"a cancelled copy must stop before writing the whole source")
+	info, err := os.Stat(dstPath)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, info.Size(), int64(chunk+1),
+		"a cancelled copy must stop at the next read boundary")
 }
