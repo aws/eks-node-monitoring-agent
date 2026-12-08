@@ -2,13 +2,18 @@ package collect
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 )
 
 // IPAMD keeps one datastore per network card in the state directory; all its
@@ -97,4 +102,25 @@ func TestIPAMDDatastoresBottlerocket(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dst, "ipamd/ipam.json"))
 	require.NoError(t, err)
 	assert.Equal(t, `{"allocations":[]}`, string(got))
+}
+
+func TestIPAMDCollectUsesIntrospectionOverride(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(r.URL.Path))
+	}))
+	defer server.Close()
+	t.Setenv(config.IPAMD_INTROSPECTION_ADDRESS_ENV, strings.TrimPrefix(server.URL, "http://"))
+
+	dst := t.TempDir()
+	acc, err := NewAccessor(context.Background(), Config{Root: t.TempDir(), Destination: dst})
+	require.NoError(t, err)
+
+	// metrics on localhost:61678 fails here
+	_ = IPAMD{}.Collect(acc)
+
+	for _, entry := range introspectionDataPoints {
+		got, err := os.ReadFile(filepath.Join(dst, "ipamd", entry+".json"))
+		require.NoError(t, err, entry)
+		assert.Equal(t, "/v1/"+entry, string(got), entry)
+	}
 }
