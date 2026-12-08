@@ -59,6 +59,7 @@ func Configure() (testenv env.Environment, setupFuncs []env.Func, finishFuncs []
 	if err != nil {
 		log.Fatalf("failed to initialize test environment: %v", err)
 	}
+	monitors.AgentInstalledBySuite = installAgent
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

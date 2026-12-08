@@ -3,6 +3,8 @@ package monitors
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,14 @@ func NvidiaMonitor(awsCfg aws.Config) types.Feature {
 			dcgmiArgs := []string{"test", "--inject", "--gpuid", "0", "-f", "319", "-v", "1"}
 			t.Logf("Injecting DCGM error code via dcgmi args: %v", dcgmiArgs)
 			if err := dcgmiExec(ctx, t, cfg, targetNode.Name, dcgmiArgs); err != nil {
+				// DCGM 4.8+ only allows injection when nv-hostengine runs with
+				// DCGM_ENABLE_INJECTION_APIS=1. The suite's own manifest sets it, so
+				// there this is a real failure. An agent installed some other way,
+				// such as the EKS add-on, keeps injection off on purpose, so the
+				// fault cannot be created and the test cannot run.
+				if errors.Is(err, errDCGMInjectionDisabled) && !AgentInstalledBySuite {
+					t.Skipf("skipping because DCGM injection is disabled in the installed agent configuration: %v", err)
+				}
 				t.Fatal(err)
 			}
 			if err := wait.For(
@@ -173,8 +183,15 @@ func dcgmiPodExec(ctx context.Context, t *testing.T, cfg *envconf.Config, dcgmPo
 		append([]string{"dcgmi"}, dcgmiArgs...), &out, &out,
 	)
 	t.Logf("dcgmi logs:\n%s", out.String())
+	if err != nil && strings.Contains(out.String(), "Feature not supported") {
+		return fmt.Errorf("%w: %w", errDCGMInjectionDisabled, err)
+	}
 	return err
 }
+
+// errDCGMInjectionDisabled is returned when nv-hostengine rejects an inject
+// because its injection APIs are disabled.
+var errDCGMInjectionDisabled = errors.New("DCGM injection APIs are disabled")
 
 func dcgmiHostExec(ctx context.Context, cfg *envconf.Config, nodeName string, dcgmiArgs []string) error {
 	const podName = "dcgmi-host-pod"
