@@ -53,6 +53,7 @@ nodeAgent:
   dcgmAddress: ""
   # -- Optional ipamd introspection API address (host:port). When empty, the agent uses localhost:61679.
   # Set when the VPC CNI is configured with INTROSPECTION_BIND_ADDRESS, e.g. "169.254.1.1:61679".
+  # Outside Auto Mode the IPAMD liveness check reads this port, so DISABLE_INTROSPECTION=true in the VPC CNI makes it report IPAMDNotRunning even though ipamd is running.
   ipamdIntrospectionAddress: ""
   # -- Optional pod DNS policy. Set to ClusterFirstWithHostNet when dcgmAddress uses a Kubernetes Service hostname.
   dnsPolicy: ""
