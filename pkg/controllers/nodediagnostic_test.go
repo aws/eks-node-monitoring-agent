@@ -622,6 +622,26 @@ func newLogCaptureFixture(t *testing.T, timeout time.Duration, collectCalls *ato
 	return c, nd
 }
 
+func TestGuardBusyError_ShouldWait(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     guardBusyError
+		timeout time.Duration
+		want    bool
+	}{
+		{"unknown hold time", guardBusyError{}, time.Minute, true},
+		{"known, below timeout", guardBusyError{held: 10 * time.Second, heldKnown: true}, time.Minute, true},
+		{"known, exactly timeout", guardBusyError{held: time.Minute, heldKnown: true}, time.Minute, false},
+		{"known, above timeout", guardBusyError{held: 2 * time.Minute, heldKnown: true}, time.Minute, false},
+		{"unknown, zero timeout", guardBusyError{}, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.err.shouldWait(tt.timeout))
+		})
+	}
+}
+
 func TestHandleLogCapture_GuardHeldShorterThanTimeout_Requeues(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)

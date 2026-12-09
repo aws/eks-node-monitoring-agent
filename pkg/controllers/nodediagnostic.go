@@ -204,9 +204,19 @@ const guardBusyRetryInterval = 30 * time.Second
 // guardBusyError is returned by collectLogsBounded when another log
 // collection holds the guard.
 type guardBusyError struct {
-	// held is how long the guard has been held; only meaningful if heldKnown.
+	// held is how long the guard has been held. It is only meaningful if
+	// heldKnown. heldKnown is false while the holder is just starting or just
+	// finishing, when the guard has no start time to report.
 	held      time.Duration
 	heldKnown bool
+}
+
+// shouldWait reports whether a refused NodeDiagnostic should be requeued. An
+// unknown hold time waits: the guard was just taken or is being released, so
+// the next retry sees a stored start time or a free guard. The capture timeout
+// stays the only bound on how long a known hold is waited out.
+func (e *guardBusyError) shouldWait(timeout time.Duration) bool {
+	return !e.heldKnown || e.held < timeout
 }
 
 func (e *guardBusyError) Error() string {
@@ -261,11 +271,18 @@ func (c *nodeDiagnosticController) handleLogCapture(ctx context.Context, nodeDia
 	archiveReader, issueCount, err := c.collectLogsBounded(ctx, nodeDiagnostic.Spec.Categories)
 	var busy *guardBusyError
 	if errors.As(err, &busy) {
-		if busy.heldKnown && busy.held < c.captureTimeout() {
-			if retrying {
+		if busy.shouldWait(c.captureTimeout()) {
+			switch {
+			case retrying && busy.heldKnown:
 				log.V(1).Info("guard still held, requeueing", "heldFor", busy.held.Truncate(time.Second))
-			} else {
+			case retrying:
+				log.V(1).Info("guard busy, hold time not known yet, waiting")
+			case busy.heldKnown:
 				log.Info("guard held by another log collection, waiting", "heldFor", busy.held.Truncate(time.Second))
+			default:
+				log.Info("guard busy, hold time not known yet, waiting")
+			}
+			if !retrying {
 				c.waitingGeneration = generation
 				c.waitingStartedAt = startedAt
 			}
