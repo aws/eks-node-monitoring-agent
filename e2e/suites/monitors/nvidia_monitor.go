@@ -176,14 +176,19 @@ func dcgmiExec(ctx context.Context, t *testing.T, cfg *envconf.Config, nodeName 
 	}
 }
 
-func dcgmiPodExec(ctx context.Context, t *testing.T, cfg *envconf.Config, dcgmPod *corev1.Pod, dcgmiArgs []string) error {
-	var out bytes.Buffer
+func execInPod(ctx context.Context, cfg *envconf.Config, pod *corev1.Pod, command []string) (string, error) {
+	var stdout, stderr bytes.Buffer
 	err := cfg.Client().Resources().ExecInPod(ctx,
-		dcgmPod.Namespace, dcgmPod.Name, dcgmPod.Spec.Containers[0].Name,
-		append([]string{"dcgmi"}, dcgmiArgs...), &out, &out,
+		pod.Namespace, pod.Name, pod.Spec.Containers[0].Name,
+		command, &stdout, &stderr,
 	)
-	t.Logf("dcgmi logs:\n%s", out.String())
-	if err != nil && strings.Contains(out.String(), "Feature not supported") {
+	return stdout.String() + stderr.String(), err
+}
+
+func dcgmiPodExec(ctx context.Context, t *testing.T, cfg *envconf.Config, dcgmPod *corev1.Pod, dcgmiArgs []string) error {
+	out, err := execInPod(ctx, cfg, dcgmPod, append([]string{"dcgmi"}, dcgmiArgs...))
+	t.Logf("dcgmi logs:\n%s", out)
+	if err != nil && strings.Contains(out, "Feature not supported") {
 		return fmt.Errorf("%w: %w", errDCGMInjectionDisabled, err)
 	}
 	return err
