@@ -115,8 +115,11 @@ func TestIPAMDCollectUsesIntrospectionOverride(t *testing.T) {
 	acc, err := NewAccessor(context.Background(), Config{Root: t.TempDir(), Destination: dst})
 	require.NoError(t, err)
 
-	// metrics on localhost:61678 fails here
-	_ = IPAMD{}.Collect(acc)
+	err = IPAMD{}.Collect(acc)
+	require.Error(t, err)
+	for _, line := range strings.Split(err.Error(), "\n") {
+		assert.Contains(t, line, "localhost:61678", "only the metrics endpoint may fail")
+	}
 
 	for _, entry := range introspectionDataPoints {
 		got, err := os.ReadFile(filepath.Join(dst, "ipamd", entry+".json"))
