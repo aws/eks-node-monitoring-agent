@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,19 @@ func TestNewLoggerVerbosity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestParseFlagsDefaultVerbosity(t *testing.T) {
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	os.Args = []string{"eks-node-monitoring-agent"}
+
+	if err := parseFlags(); err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if verbosity != 0 {
+		t.Errorf("default verbosity = %d, want 0", verbosity)
 	}
 }
 
