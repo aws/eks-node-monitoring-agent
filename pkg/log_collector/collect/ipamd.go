@@ -38,7 +38,8 @@ func (m IPAMD) Collect(acc *Accessor) error {
 			merr = errors.Join(merr, acc.WriteOutput(fmt.Sprintf("ipamd/%s.json", entry), resp))
 		}
 	}
-	// the VPC CNI always serves metrics on :61678, even when introspection is rebound
+	// the VPC CNI always serves metrics on :61678, even when introspection is rebound:
+	// https://github.com/aws/amazon-vpc-cni-k8s/blob/298969901c6cd167fb650579bbcf4b6ff78cbc68/utils/prometheusmetrics/prometheusmetrics.go#L241
 	if resp, err := collectEndpoint("http://localhost:61678/", "metrics"); err != nil {
 		merr = errors.Join(merr, err)
 	} else {
