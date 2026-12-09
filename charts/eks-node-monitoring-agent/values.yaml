@@ -180,6 +180,8 @@ dcgmAgent:
   priorityClassName: system-node-critical
   # -- Pod annotations applied to the dcgm exporter
   podAnnotations: {}  
+  # -- Additional environment variables for the dcgm-server container, appended after the NVIDIA_* variables the chart sets.
+  env: []
 
 # -- Update strategy for all daemon sets
 updateStrategy:
