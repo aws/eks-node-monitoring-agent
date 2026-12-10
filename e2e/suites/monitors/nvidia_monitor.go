@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +67,9 @@ func NvidiaMonitor(awsCfg aws.Config) types.Feature {
 		}).
 		Assess("DoubleBitError", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			startTime := metav1.Now()
+			// DCGM 4.8+ accepts injection only with DCGM_ENABLE_INJECTION_APIS=1, which an
+			// agent installed some other way, such as the EKS add-on, must not set.
+			injectionMustBeRejected := !AgentInstalledBySuite && dcgmServerRequiresInjectionOptIn(ctx, t, cfg, targetNode.Name)
 			dcgmiArgs := []string{"test", "--inject", "--gpuid", "0", "-f", "319", "-v", "1"}
 			t.Logf("Injecting DCGM error code via dcgmi args: %v", dcgmiArgs)
 			if err := dcgmiExec(ctx, t, cfg, targetNode.Name, dcgmiArgs); err != nil {
@@ -77,6 +82,9 @@ func NvidiaMonitor(awsCfg aws.Config) types.Feature {
 					t.Skipf("skipping because DCGM injection is disabled in the installed agent configuration: %v", err)
 				}
 				t.Fatal(err)
+			}
+			if injectionMustBeRejected {
+				t.Fatal("dcgm-server accepted a fault injection, but an agent not installed by this suite must not enable DCGM_ENABLE_INJECTION_APIS")
 			}
 			if err := wait.For(
 				nodeConditionWaiter(ctx,
@@ -192,6 +200,25 @@ func dcgmiPodExec(ctx context.Context, t *testing.T, cfg *envconf.Config, dcgmPo
 		return fmt.Errorf("%w: %w", errDCGMInjectionDisabled, err)
 	}
 	return err
+}
+
+var dcgmiVersionPattern = regexp.MustCompile(`version:\s*(\d+)\.(\d+)`)
+
+func dcgmServerRequiresInjectionOptIn(ctx context.Context, t *testing.T, cfg *envconf.Config, nodeName string) bool {
+	dcgmPod, ok := getDcgmPod(ctx, t, cfg, nodeName)
+	if !ok {
+		return false
+	}
+	out, err := execInPod(ctx, cfg, dcgmPod, []string{"dcgmi", "--version"})
+	match := dcgmiVersionPattern.FindStringSubmatch(out)
+	if err != nil || match == nil {
+		t.Logf("could not read the dcgm-server DCGM version: %v\n%s", err, out)
+		return false
+	}
+	major, _ := strconv.Atoi(match[1])
+	minor, _ := strconv.Atoi(match[2])
+	t.Logf("dcgm-server runs DCGM %d.%d", major, minor)
+	return major > 4 || (major == 4 && minor >= 8)
 }
 
 // errDCGMInjectionDisabled is returned when nv-hostengine rejects an inject
