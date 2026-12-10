@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -60,18 +62,21 @@ func fakeGet(byCategory map[v1alpha1.LogCategory][]collect.Collector) func(...v1
 	}
 }
 
-// testDeps fakes the host and points TMPDIR at an empty folder, so tests can
-// check that no step folder is left behind.
+// testDeps fakes the host and returns the step root, an empty folder, so tests
+// can check that no step folder is left behind. TMPDIR points at another empty
+// folder so a step folder in the wrong place cannot go unnoticed.
 func testDeps(t *testing.T, byCategory map[v1alpha1.LogCategory][]collect.Collector) (collectDeps, string) {
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMPDIR", t.TempDir())
+	stepRoot := t.TempDir()
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(tmp, "none")) // keep NewAccessor off the developer's AWS config
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(tmp, "none"))
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	return collectDeps{
+		stepRoot:   stepRoot,
 		freeDisk:   func(string) (uint64, uint64, error) { return testTotal, testTotal, nil },
 		collectors: fakeGet(byCategory),
-	}, tmp
+	}, stepRoot
 }
 
 func runSteps(ctx context.Context, deps collectDeps, handle StepFunc) (Summary, error) {
@@ -115,7 +120,7 @@ func TestCollectSteps_EachStepGetsOwnFolderRemovedAfterHandle(t *testing.T) {
 		{name: "handle fails and loop continues", handleErr: errors.New("handle boom")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			deps, tmp := testDeps(t, fixture())
+			deps, root := testDeps(t, fixture())
 
 			var dirs []string
 			summary, err := runSteps(context.Background(), deps, func(_ context.Context, step Step) error {
@@ -130,7 +135,7 @@ func TestCollectSteps_EachStepGetsOwnFolderRemovedAfterHandle(t *testing.T) {
 			for _, dir := range dirs {
 				assert.NoDirExists(t, dir, "the folder must be gone after handle returns")
 			}
-			requireEmptyDir(t, tmp)
+			requireEmptyDir(t, root)
 			assert.Equal(t, 5, summary.Steps)
 			if tc.handleErr != nil {
 				assert.Equal(t, 5, summary.HandleErrors)
@@ -221,10 +226,10 @@ func TestCollectSteps_DiskChecks(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			deps, tmp := testDeps(t, fixture())
+			deps, root := testDeps(t, fixture())
 			calls := 0
 			deps.freeDisk = func(dir string) (uint64, uint64, error) {
-				assert.Equal(t, os.TempDir(), dir, "the check must look at the temp disk")
+				assert.Equal(t, deps.stepRoot, dir, "the check must look at the disk the step folders use")
 				calls++
 				free, err := tc.free(calls)
 				return free, testTotal, err
@@ -249,9 +254,98 @@ func TestCollectSteps_DiskChecks(t *testing.T) {
 				skipped = append(skipped, s.Name)
 			}
 			assert.Equal(t, tc.wantSkipped, skipped)
-			requireEmptyDir(t, tmp)
+			requireEmptyDir(t, root)
 		})
 	}
+}
+
+func TestCollectSteps_StepFoldersAreUnderStepRoot(t *testing.T) {
+	deps, root := testDeps(t, fixture())
+	var dirs []string
+	_, err := runSteps(context.Background(), deps, func(_ context.Context, step Step) error {
+		dirs = append(dirs, step.Dir)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, dirs, 5)
+	for _, dir := range dirs {
+		assert.Equal(t, root, filepath.Dir(dir))
+		assert.Contains(t, filepath.Base(dir), stepDirPrefix)
+		assert.NoDirExists(t, dir)
+	}
+	requireEmptyDir(t, root)
+}
+
+func TestCleanStaleStepDirs(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	mk := func(name string, age time.Duration) string {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.Mkdir(path, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(path, "f"), []byte("x"), 0o600))
+		mtime := now.Add(-age)
+		require.NoError(t, os.Chtimes(path, mtime, mtime))
+		return path
+	}
+	old := mk(stepDirPrefix+"old", 2*time.Hour)
+	fresh := mk(stepDirPrefix+"fresh", 5*time.Minute)
+	other := mk("something-else", 48*time.Hour)
+
+	cleanStaleStepDirs(logr.Discard(), root, now)
+
+	assert.NoDirExists(t, old, "an old step folder is left from a killed capture")
+	assert.DirExists(t, fresh, "a young folder may belong to a live capture")
+	assert.DirExists(t, other, "only step folders are ours to delete")
+
+	assert.NotPanics(t, func() {
+		cleanStaleStepDirs(logr.Discard(), filepath.Join(root, "missing"), now)
+	})
+}
+
+func TestCollectSteps_FreeDiskIsCheckedOnStepRoot(t *testing.T) {
+	deps, _ := testDeps(t, fixture())
+	deps.stepRoot = filepath.Join(t.TempDir(), "not", "yet", "there")
+	var asked []string
+	deps.freeDisk = func(dir string) (uint64, uint64, error) {
+		asked = append(asked, dir)
+		return testTotal, testTotal, nil
+	}
+	_, err := runSteps(context.Background(), deps, func(context.Context, Step) error { return nil })
+	require.NoError(t, err)
+	require.NotEmpty(t, asked)
+	for _, dir := range asked {
+		assert.Equal(t, deps.stepRoot, dir)
+		assert.NotEqual(t, os.TempDir(), dir)
+	}
+}
+
+func TestCollectSteps_UnusableStepRootFallsBackToTempDir(t *testing.T) {
+	deps, _ := testDeps(t, fixture())
+	tmp := os.TempDir()
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	deps.stepRoot = filepath.Join(blocker, "steps")
+	var asked []string
+	deps.freeDisk = func(dir string) (uint64, uint64, error) {
+		asked = append(asked, dir)
+		return testTotal, testTotal, nil
+	}
+	var dirs []string
+	summary, err := runSteps(context.Background(), deps, func(_ context.Context, step Step) error {
+		dirs = append(dirs, step.Dir)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 5, summary.Steps)
+	assert.Zero(t, summary.Failed)
+	require.Len(t, dirs, 5)
+	for _, dir := range dirs {
+		assert.Equal(t, tmp, filepath.Dir(dir))
+	}
+	for _, dir := range asked {
+		assert.Equal(t, tmp, dir)
+	}
+	requireEmptyDir(t, tmp)
 }
 
 func TestFreeDiskBytes(t *testing.T) {
@@ -318,4 +412,47 @@ func TestDirSize(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, files)
 	assert.Equal(t, int64(10), size)
+}
+
+func TestCollectSteps_PanickingCollectorFailsOnlyItsStep(t *testing.T) {
+	ran := map[string]bool{}
+	deps, root := testDeps(t, map[v1alpha1.LogCategory][]collect.Collector{
+		v1alpha1.LogCategoryBase: {
+			&alpha{fakeCollector{func(*collect.Accessor) error { ran["alpha"] = true; return nil }}},
+			&bravo{fakeCollector{func(*collect.Accessor) error { panic("bravo exploded") }}},
+			&charlie{fakeCollector{func(*collect.Accessor) error { ran["charlie"] = true; return nil }}},
+		},
+	})
+	var steps []Step
+	var reports []string
+	summary, err := runSteps(context.Background(), deps, func(_ context.Context, step Step) error {
+		report, _ := os.ReadFile(filepath.Join(step.Dir, logCaptureReportLog))
+		steps, reports = append(steps, step), append(reports, string(report))
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, steps, 3, "a panic must not stop the loop")
+	assert.True(t, steps[1].Failed)
+	assert.Equal(t, 1, summary.Failed)
+	assert.True(t, ran["alpha"] && ran["charlie"], "the other collectors must still run")
+	assert.Contains(t, reports[1], "panic: bravo exploded")
+	assert.NotContains(t, reports[1], "goroutine", "the stack belongs in the agent log only")
+	requireEmptyDir(t, root)
+}
+
+func TestCollectSteps_PanickingHandlerCountsAsHandleError(t *testing.T) {
+	deps, root := testDeps(t, fixture())
+	handled := 0
+	summary, err := runSteps(context.Background(), deps, func(context.Context, Step) error {
+		handled++
+		if handled == 2 {
+			panic("handler exploded")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 5, handled, "the loop must go on after a handler panic")
+	assert.Equal(t, 1, summary.HandleErrors)
+	assert.Zero(t, summary.Failed)
+	requireEmptyDir(t, root)
 }

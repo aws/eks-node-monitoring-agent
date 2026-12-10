@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,7 +43,21 @@ const (
 	// A capture often fires because the disk is filling, and writing more could
 	// push the node into DiskPressure. The kubelet evicts pods at 10% free by
 	// default, so staying above that keeps a capture from getting the agent evicted.
+	// The check is on the filesystem that holds the step folders, which is the
+	// node disk, because that is the disk the kubelet evicts on (nodefs).
 	minFreePercent = 12
+
+	// stepRootRelPath is under /var/lib so the folders sit on the node disk. On
+	// Auto Mode the default temp dir is a tmpfs, which would put collected files
+	// in memory and make the free-space check measure memory.
+	stepRootRelPath = "var/lib/eks-node-monitoring-agent/log-capture"
+
+	stepDirPrefix = "eks-log-collector-"
+
+	// staleStepAge is long enough that a rolling update never deletes the old
+	// pod's live folder, and short enough that a capture killed mid-run does not
+	// hold the disk for long.
+	staleStepAge = 1 * time.Hour
 
 	logCaptureReportLog = "log-capture-errors.log"
 	skipReasonLowDisk   = "low disk"
@@ -84,14 +100,17 @@ type Summary struct {
 
 // collectDeps are the host-touching pieces, faked in tests.
 type collectDeps struct {
+	// stepRoot holds the per-step folders.
+	stepRoot   string
 	freeDisk   func(dir string) (free, total uint64, err error)
 	collectors func(categories ...v1alpha1.LogCategory) []collect.Collector
 }
 
 // CollectSteps runs the categories' collectors one at a time in a fixed order.
-// Each gets its own temp folder, removed after handle, so only one output is on disk.
+// Each gets its own folder on the node disk, removed after handle, so only one output is on disk.
 func CollectSteps(ctx context.Context, runtimeContext *config.RuntimeContext, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
 	return collectSteps(ctx, runtimeContext, categories, handle, collectDeps{
+		stepRoot:   defaultStepRoot(),
 		freeDisk:   freeDiskBytes,
 		collectors: logcollection.GetCollectors,
 	})
@@ -101,6 +120,10 @@ func collectSteps(ctx context.Context, runtimeContext *config.RuntimeContext, ca
 	logger := log.FromContext(ctx)
 	var summary Summary
 
+	// The folder is on the host disk, so a capture killed by an OOM kill or a
+	// panic leaves it behind. Only folders older than staleStepAge go, so a
+	// rolling update does not delete the old pod's live folder.
+	cleanStaleStepDirs(logger, deps.stepRoot, time.Now())
 	queue := orderedCollectors(deps.collectors, categories)
 	for i, next := range queue {
 		// Stop instead of finishing a run no one will use.
@@ -127,7 +150,12 @@ func collectSteps(ctx context.Context, runtimeContext *config.RuntimeContext, ca
 
 // diskIsLow counts a failed check as fine, so it cannot block an urgent capture.
 func diskIsLow(logger logr.Logger, deps collectDeps) bool {
-	free, total, err := deps.freeDisk(os.TempDir())
+	dir := deps.stepRoot
+	// The check must see the disk the folders go on, so make sure it exists.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		dir = os.TempDir()
+	}
+	free, total, err := deps.freeDisk(dir)
 	if err != nil {
 		logger.Error(err, "failed to check free disk space, continuing")
 		return false
@@ -139,7 +167,7 @@ func diskIsLow(logger logr.Logger, deps collectDeps) bool {
 func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.RuntimeContext, deps collectDeps, next namedCollector, handle StepFunc, summary *Summary) {
 	started := time.Now()
 
-	dir, err := os.MkdirTemp("", "eks-log-collector-*")
+	dir, err := newStepDir(logger, deps.stepRoot)
 	if err != nil {
 		logger.Error(err, "failed to create temp directory", "step", next.name)
 		summary.Failed++
@@ -149,7 +177,10 @@ func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.Run
 
 	step := Step{Name: next.name, Dir: dir}
 	// One failed collector must not stop the loop: record it and keep going.
-	if err := collectInto(ctx, runtimeContext, next.collector, dir); err != nil {
+	collectErr := recoverToError(logger, next.name, func() error {
+		return collectInto(ctx, runtimeContext, next.collector, dir)
+	})
+	if err := collectErr; err != nil {
 		logger.Error(err, "failed collection task", "step", next.name)
 		report := fmt.Sprintf("--- Errors in collector %q ---\n%s\n", next.name, err)
 		if err := os.WriteFile(filepath.Join(dir, logCaptureReportLog), []byte(report), 0644); err != nil {
@@ -168,10 +199,64 @@ func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.Run
 	summary.Bytes += step.Bytes
 
 	// A handler failure loses only this step, so keep collecting.
-	if err := handle(ctx, step); err != nil {
+	handleErr := recoverToError(logger, next.name, func() error { return handle(ctx, step) })
+	if err := handleErr; err != nil {
 		logger.Error(err, "failed to handle collected step", "step", next.name)
 		summary.HandleErrors++
 	}
+}
+
+// defaultStepRoot is where step folders go on the host disk.
+func defaultStepRoot() string {
+	return filepath.Join(config.HostRoot(), stepRootRelPath)
+}
+
+// newStepDir creates a step folder under root. A capture is worth more than
+// the disk placement, so an unusable root falls back to the temp dir.
+func newStepDir(logger logr.Logger, root string) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		logger.Info("cannot create the log capture folder, falling back to os.TempDir()", "root", root, "error", err.Error())
+		root = ""
+	}
+	return os.MkdirTemp(root, stepDirPrefix+"*")
+}
+
+// cleanStaleStepDirs removes step folders under root that are older than staleStepAge.
+func cleanStaleStepDirs(logger logr.Logger, root string, now time.Time) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Info("failed to list old log capture folders", "root", root, "error", err.Error())
+		}
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), stepDirPrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) <= staleStepAge {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			logger.Info("failed to remove an old log capture folder", "path", path, "error", err.Error())
+		}
+	}
+}
+
+// recoverToError turns a panic in fn into an error, so one broken collector or
+// handler fails its own step instead of exiting the agent. After a restart
+// every condition is reported healthy again, so the fault that started the
+// capture would be lost. The stack goes to the agent log only.
+func recoverToError(logger logr.Logger, step string, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+			logger.Error(err, "recovered a panic", "step", step, "stack", string(debug.Stack()))
+		}
+	}()
+	return fn()
 }
 
 // collectInto runs one collector with its output written to dir.

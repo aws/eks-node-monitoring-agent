@@ -3,6 +3,8 @@ package autocapture
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -70,6 +72,19 @@ func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, run
 		w.lastCapture = loadCooldowns(cooldownFile, w.now(), w.cooldown, log)
 	}
 	return w
+}
+
+// collectRecovered turns a panic anywhere in w.collect into an error. Without
+// it a panic skips guard.Release and takes the agent down.
+func (w *Worker) collectRecovered(ctx context.Context, req manager.CaptureRequest, handle StepFunc) (summary Summary, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+			w.log.Error(err, "recovered a panic while collecting logs",
+				"condition", req.Condition, "reason", req.Reason, "stack", string(debug.Stack()))
+		}
+	}()
+	return w.collect(ctx, CategoriesFor(req.Condition), handle)
 }
 
 // persistCooldowns saves lastCapture. A failed write is logged and ignored: it
@@ -153,7 +168,7 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 	// Buffered so the send never blocks after handle stops waiting.
 	done := make(chan collectResult, 1)
 	go func() {
-		summary, err := w.collect(ctxCap, CategoriesFor(req.Condition), func(_ context.Context, step Step) error {
+		summary, err := w.collectRecovered(ctxCap, req, func(_ context.Context, step Step) error {
 			// Per-collector detail is for debugging; the end summary is what
 			// an operator needs.
 			w.log.V(3).Info("collector collected",

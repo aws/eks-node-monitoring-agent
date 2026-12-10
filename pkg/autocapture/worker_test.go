@@ -592,3 +592,20 @@ func TestWorker_GuardBusyDropIsNotRememberedAfterRestart(t *testing.T) {
 	assert.Equal(t, 1, counts[msgRequest], "a dropped request must not block a capture after a restart")
 	assert.Equal(t, 0, counts[msgSkip])
 }
+
+// Without a recover in the worker goroutine a panic would skip guard.Release
+// and end the agent.
+func TestWorker_PanicInCollectIsRecoveredAndReleasesGuard(t *testing.T) {
+	counts := map[string]int{}
+	errs := map[string]error{}
+	guard := &captureguard.Guard{}
+	w := NewWorker(make(chan manager.CaptureRequest), bucketClient(t), nil, guard, "", countingLoggerWithErrors(counts, errs))
+	w.collect = func(context.Context, []v1alpha1.LogCategory, StepFunc) (Summary, error) {
+		panic("collect exploded")
+	}
+	w.handle(context.Background(), manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"})
+	assert.True(t, guard.TryAcquire(), "the guard must be free after a panic")
+	guard.Release()
+	assert.Equal(t, 1, counts[msgFailed], "the panic must be logged as a failed capture")
+	assert.ErrorContains(t, errs[msgFailed], "collect exploded")
+}
