@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +33,53 @@ func TestRegisteredCheck(t *testing.T) {
 			t.Fatalf("unexpected error after registration: %v", err)
 		}
 	})
+}
+
+// TestNewLoggerVerbosity pins which lines each verbosity emits. The default
+// (0) must emit info and drop V(1)+, so a stock install logs no debug lines.
+func TestNewLoggerVerbosity(t *testing.T) {
+	for _, tc := range []struct {
+		verbosity int
+		want      []string
+		dropped   []string
+	}{
+		{verbosity: 0, want: []string{`"msg":"info line"`}, dropped: []string{"v1 line", "v2 line"}},
+		{verbosity: 1, want: []string{`"msg":"info line"`, `"level":"debug","ts"`, "v1 line"}, dropped: []string{"v2 line"}},
+		{verbosity: 2, want: []string{"info line", "v1 line", "v2 line"}, dropped: []string{"Level("}},
+	} {
+		t.Run(fmt.Sprintf("v=%d", tc.verbosity), func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := newLogger(&buf, tc.verbosity)
+			logger.Info("info line")
+			logger.V(1).Info("v1 line")
+			logger.V(2).Info("v2 line")
+
+			out := buf.String()
+			for _, s := range tc.want {
+				if !strings.Contains(out, s) {
+					t.Errorf("expected output to contain %q, got:\n%s", s, out)
+				}
+			}
+			for _, s := range tc.dropped {
+				if strings.Contains(out, s) {
+					t.Errorf("expected output not to contain %q, got:\n%s", s, out)
+				}
+			}
+		})
+	}
+}
+
+func TestParseFlagsDefaultVerbosity(t *testing.T) {
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	os.Args = []string{"eks-node-monitoring-agent"}
+
+	if err := parseFlags(); err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if verbosity != 0 {
+		t.Errorf("default verbosity = %d, want 0", verbosity)
+	}
 }
 
 // TestHealthProbesServeWhileStartupRunnableBlocks pins the guarantee the startup
