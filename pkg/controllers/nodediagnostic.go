@@ -3,6 +3,7 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 	"github.com/aws/eks-node-monitoring-agent/pkg/log_collector/collect"
 	"github.com/aws/eks-node-monitoring-agent/pkg/logcollection"
 	packet_capture "github.com/aws/eks-node-monitoring-agent/pkg/packet_capture"
+	"github.com/aws/eks-node-monitoring-agent/pkg/util/captureguard"
 	fileutil "github.com/aws/eks-node-monitoring-agent/pkg/util/file"
 	netutil "github.com/aws/eks-node-monitoring-agent/pkg/util/net"
 )
@@ -60,22 +62,29 @@ type nodeDiagnosticController struct {
 	// is only set in tests, which cannot wait out the real bound.
 	logCaptureTimeout time.Duration
 
-	// captureRunning reports whether a previous log collection has not returned
-	// yet. A collector blocked on unresponsive host I/O never returns, so
-	// without this every later NodeDiagnostic would start a fresh collection and
-	// leak both a goroutine and the temp directory that collection is writing
-	// into, for the life of the node.
-	captureRunning atomic.Bool
-	// captureStartedAt is the unix nano timestamp of the outstanding collection,
-	// and is only meaningful while captureRunning is true.
-	captureStartedAt atomic.Int64
+	// guard allows only one log collection at a time. A collector blocked on
+	// unresponsive host I/O never returns, so without this every later
+	// NodeDiagnostic would start a fresh collection and leak both a goroutine
+	// and the temp directory that collection is writing into, for the life of
+	// the node. It is shared with the auto log capture worker, which can hold
+	// the same slot.
+	guard *captureguard.Guard
+	// waitingGeneration and waitingStartedAt identify the NodeDiagnostic that is
+	// waiting for guard, and when it first began to. They keep StartedAt stable
+	// across requeues, so the status does not restart its clock every retry.
+	// Reconcile is serialized (MaxConcurrentReconciles is 1), so no lock is
+	// needed. They are deliberately in memory only: after an NMA restart the
+	// clock starts again.
+	waitingGeneration int64
+	waitingStartedAt  metav1.Time
 }
 
-func NewNodeDiagnosticController(kubeClient client.Client, nodeName string, runtimeContext *config.RuntimeContext) *nodeDiagnosticController {
+func NewNodeDiagnosticController(kubeClient client.Client, nodeName string, runtimeContext *config.RuntimeContext, guard *captureguard.Guard) *nodeDiagnosticController {
 	c := &nodeDiagnosticController{
 		kubeClient:     kubeClient,
 		nodeName:       nodeName,
 		runtimeContext: runtimeContext,
+		guard:          guard,
 	}
 	c.captureFunc = c.captureAndUploadPackets
 	c.collectFunc = c.collectLogs
@@ -178,41 +187,137 @@ func (c *nodeDiagnosticController) Reconcile(ctx context.Context, nodeDiagnostic
 		return reconcile.Result{}, nil
 	}
 
-	logErr := c.handleLogCapture(ctx, nodeDiagnostic)
+	requeueAfter, logErr := c.handleLogCapture(ctx, nodeDiagnostic)
 	packetErr := c.handlePacketCapture(ctx, nodeDiagnostic)
 
 	if logErr != nil || packetErr != nil {
 		return reconcile.Result{}, fmt.Errorf("captures failed: log=%v, packet=%v", logErr, packetErr)
 	}
-
-	return reconcile.Result{}, nil
+	return reconcile.Result{RequeueAfter: requeueAfter}, nil
 }
 
-// handleLogCapture handles the log capture workflow. This is the existing log
-// capture logic extracted from Reconcile for clarity.
-func (c *nodeDiagnosticController) handleLogCapture(ctx context.Context, nodeDiagnostic *v1alpha1.NodeDiagnostic) error {
+// guardBusyRetryInterval is how long a NodeDiagnostic waits before retrying
+// when the guard is held. The wait is bounded by the capture timeout, and a
+// shorter interval adds API traffic for no gain.
+const guardBusyRetryInterval = 30 * time.Second
+
+// guardBusyError is returned by collectLogsBounded when another log
+// collection holds the guard.
+type guardBusyError struct {
+	// held is how long the guard has been held. It is only meaningful if
+	// heldKnown. heldKnown is false while the holder is just starting or just
+	// finishing, when the guard has no start time to report.
+	held      time.Duration
+	heldKnown bool
+}
+
+// shouldWait reports whether a refused NodeDiagnostic should be requeued. An
+// unknown hold time waits: the guard was just taken or is being released, so
+// the next retry sees a stored start time or a free guard. The capture timeout
+// stays the only bound on how long a known hold is waited out.
+func (e *guardBusyError) shouldWait(timeout time.Duration) bool {
+	return !e.heldKnown || e.held < timeout
+}
+
+func (e *guardBusyError) Error() string {
+	if e.heldKnown {
+		return fmt.Sprintf(
+			"another log collection is already running (started %s ago); not starting another until it finishes",
+			e.held.Truncate(time.Second))
+	}
+	return "another log collection is already running; not starting another until it finishes"
+}
+
+// captureTimeout returns the bound for one log collection.
+func (c *nodeDiagnosticController) captureTimeout() time.Duration {
+	if c.logCaptureTimeout > 0 {
+		return c.logCaptureTimeout
+	}
+	return LogCaptureTimeout
+}
+
+// handleLogCapture handles the log capture workflow. The returned duration is
+// zero unless the caller should requeue the NodeDiagnostic after that long
+// because the guard is held by a collection that may still finish.
+func (c *nodeDiagnosticController) handleLogCapture(ctx context.Context, nodeDiagnostic *v1alpha1.NodeDiagnostic) (time.Duration, error) {
 	if nodeDiagnostic.Spec.LogCapture == nil {
-		return nil
+		return 0, nil
 	}
 
 	log := log.FromContext(ctx)
-
-	log.Info("updating logCapture status to running")
+	// read before the status patch, which refreshes nodeDiagnostic from the API server.
+	generation := nodeDiagnostic.Generation
+	startedAt := metav1.Now()
+	retrying := c.waitingGeneration == generation && !c.waitingStartedAt.IsZero()
+	if retrying {
+		startedAt = c.waitingStartedAt
+	} else {
+		c.clearWaiting()
+	}
+	log.V(1).Info("updating logCapture status to running")
 	captureStatus := v1alpha1.CaptureStatus{
 		Type: v1alpha1.CaptureTypeLog,
 		State: v1alpha1.CaptureState{
-			Running: &v1alpha1.CaptureStateRunning{StartedAt: metav1.Now()},
+			Running: &v1alpha1.CaptureStateRunning{StartedAt: startedAt},
 		},
 	}
-
 	stored := nodeDiagnostic.DeepCopy()
 	nodeDiagnostic.Status.SetCaptureStatus(captureStatus)
 	if err := c.kubeClient.Status().Patch(ctx, nodeDiagnostic, client.MergeFrom(stored)); err != nil {
-		return err
+		return 0, err
 	}
 
 	log.Info("beginning log collection")
 	archiveReader, issueCount, err := c.collectLogsBounded(ctx, nodeDiagnostic.Spec.Categories)
+	var busy *guardBusyError
+	if errors.As(err, &busy) {
+		if busy.shouldWait(c.captureTimeout()) {
+			switch {
+			case retrying && busy.heldKnown:
+				log.V(1).Info("guard still held, requeueing", "heldFor", busy.held.Truncate(time.Second))
+			case retrying:
+				log.V(1).Info("guard busy, hold time not known yet, waiting")
+			case busy.heldKnown:
+				log.Info("guard held by another log collection, waiting", "heldFor", busy.held.Truncate(time.Second))
+			default:
+				log.Info("guard busy, hold time not known yet, waiting")
+			}
+			if !retrying {
+				c.waitingGeneration = generation
+				c.waitingStartedAt = startedAt
+			}
+			return guardBusyRetryInterval, nil
+		}
+		c.clearWaiting()
+		message := fmt.Sprintf("log collection from a previous NodeDiagnostic has not returned after %s and is still blocked on host I/O; not starting another until it does",
+			busy.held.Truncate(time.Second))
+		log.Error(err, "guard held past the capture timeout")
+		captureStatus.State = v1alpha1.CaptureState{
+			Completed: &v1alpha1.CaptureStateCompleted{
+				Reason:     v1alpha1.CaptureStateFailure,
+				Message:    message,
+				StartedAt:  startedAt,
+				FinishedAt: metav1.Now(),
+			},
+		}
+		stored := nodeDiagnostic.DeepCopy()
+		nodeDiagnostic.Status.SetCaptureStatus(captureStatus)
+		return 0, c.kubeClient.Status().Patch(ctx, nodeDiagnostic, client.MergeFrom(stored))
+	}
+	c.clearWaiting()
+	return 0, c.finishLogCapture(ctx, nodeDiagnostic, captureStatus, archiveReader, issueCount, err)
+}
+
+func (c *nodeDiagnosticController) clearWaiting() {
+	c.waitingGeneration = 0
+	c.waitingStartedAt = metav1.Time{}
+}
+
+// finishLogCapture records the outcome of a collection that was started, and
+// uploads or saves its archive.
+func (c *nodeDiagnosticController) finishLogCapture(ctx context.Context, nodeDiagnostic *v1alpha1.NodeDiagnostic, captureStatus v1alpha1.CaptureStatus, archiveReader io.Reader, issueCount int, err error) error {
+	log := log.FromContext(ctx)
+	var stored *v1alpha1.NodeDiagnostic
 	if err != nil {
 		log.Error(err, "failed to collect logs")
 		captureStatus.State = v1alpha1.CaptureState{
@@ -624,39 +729,20 @@ const LogCaptureTimeout = 20 * time.Minute
 // that collectLogs removes on return, and archiving a directory with a live
 // writer in it would race the archiver against a growing file.
 //
-// Abandoning is only safe because of captureRunning. An abandoned collection
-// still holds its goroutine and its temp directory: collectLogs removes that
+// Abandoning is only safe because of guard. An abandoned collection still
+// holds its goroutine and its temp directory: collectLogs removes that
 // directory with a deferred call which does not run until the blocked read
 // returns, and on a wedged mount it never does. While a collection is
-// outstanding this reports the block instead of starting another one, so a
-// permanently wedged collector costs one goroutine and one temp directory
-// rather than a fresh pair for every NodeDiagnostic.
+// outstanding the caller is told the guard is busy (a *guardBusyError) instead
+// of another one being started, and decides whether to wait or to fail. A
+// permanently wedged collector therefore costs one goroutine and one temp
+// directory rather than a fresh pair for every NodeDiagnostic.
 func (c *nodeDiagnosticController) collectLogsBounded(ctx context.Context, categories []v1alpha1.LogCategory) (io.Reader, int, error) {
-	timeout := c.logCaptureTimeout
-	if timeout <= 0 {
-		timeout = LogCaptureTimeout
+	timeout := c.captureTimeout()
+	if !c.guard.TryAcquire() {
+		held, ok := c.guard.HeldFor()
+		return nil, 0, &guardBusyError{held: held, heldKnown: ok}
 	}
-
-	if !c.captureRunning.CompareAndSwap(false, true) {
-		// zero means the winning caller has claimed the slot but has not stored its
-		// start time yet, so there is no duration to report. Reporting one anyway
-		// would measure from the epoch.
-		if startedAt := c.captureStartedAt.Load(); startedAt == 0 {
-			return nil, 0, fmt.Errorf(
-				"log collection from a previous NodeDiagnostic has not returned and is still blocked on host I/O; " +
-					"not starting another until it does")
-		} else {
-			blocked := time.Since(time.Unix(0, startedAt)).Truncate(time.Second)
-			return nil, 0, fmt.Errorf(
-				"log collection from a previous NodeDiagnostic has not returned after %s and is still blocked on host I/O; "+
-					"not starting another until it does", blocked)
-		}
-	}
-	// stored by the caller that claimed the slot, so the timestamp belongs to the
-	// outstanding collection. Storing it before the claim would let every refused
-	// caller overwrite it with the time of its own attempt, which reads back as
-	// zero elapsed; the refusal path above handles the not-yet-stored case instead.
-	c.captureStartedAt.Store(time.Now().UnixNano())
 
 	// not named "collect": that would shadow the log collector package.
 	collectFn := c.collectFunc
@@ -678,7 +764,7 @@ func (c *nodeDiagnosticController) collectLogsBounded(ctx context.Context, categ
 		archive, issueCount, err := collectFn(collectCtx, categories)
 		// released before publishing, so that a caller which receives the result
 		// always observes the collection as free again.
-		c.captureRunning.Store(false)
+		c.guard.Release()
 		done <- result{archive, issueCount, err}
 	}()
 
