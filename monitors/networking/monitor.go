@@ -17,7 +17,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/shirou/gopsutil/v4/process"
-	"golang.org/x/time/rate"
 	"k8s.io/client-go/tools/cache"
 	cri "k8s.io/cri-api/pkg/apis"
 	criclient "k8s.io/cri-client/pkg"
@@ -280,8 +279,12 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		go handler.Start(ctx)
 	}
 
+	// The ethtoolMonitor is created once so its stat cache persists across ticks; otherwise every
+	// reading looks like the first and allowance-exceeded spikes are never detected.
+	ethtool := makeEthtoolMonitor(mgr)
+	ethtool.log = m.log
 	for _, handler := range []interface{ Start(context.Context) error }{
-		util.NewChannelHandler(ethtoolTickHandler(mgr, m.log, readEthtoolStats), util.TimeTickWithJitterContext(ctx, reasons.AllowanceExceededCheckInterval)),
+		util.NewChannelHandler(ethtoolTickHandler(ctx, ethtool, readEthtoolStats), util.TimeTickWithJitterContext(ctx, reasons.AllowanceExceededCheckInterval)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPRulesAndRoutes(ctx) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPTables() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleInterfaces() }, util.TimeTickWithJitterContext(ctx, interfaceMonitorPeriod)),
@@ -662,9 +665,20 @@ type ethtoolMonitor struct {
 	now                func() time.Time
 }
 
+// The insight published while any of the node's interfaces exceeds its
+// link-local allowance, which caps traffic to link-local services such as the
+// VPC DNS resolver at 1024 packets per second per ENI. Every allowance
+// exceeded insight shares the type.
+const (
+	insightTypeNetworkAllowanceExceeded = "NetworkAllowanceExceeded"
+	insightReasonLinkLocal              = "LinkLocal"
+)
+
 type statTracker struct {
-	recorded    int
-	rateLimiter *rate.Limiter
+	recorded int
+	// recordedAt is when recorded was read, so the next check can measure the
+	// rate over the time that actually passed rather than assume a tick.
+	recordedAt time.Time
 }
 
 var statReasons = map[string]reasons.ReasonMeta{
@@ -675,12 +689,38 @@ var statReasons = map[string]reasons.ReasonMeta{
 	PPSExceeded:          reasons.PPSExceeded,
 }
 
-var statLimiterConstructors = map[string]func() *rate.Limiter{
-	BandwidthInExceeded:  func() *rate.Limiter { return rate.NewLimiter(rate.Every(10*time.Minute), 180) },
-	BandwidthOutExceeded: func() *rate.Limiter { return rate.NewLimiter(rate.Every(10*time.Minute), 100) },
-	ConntrackExceeded:    func() *rate.Limiter { return rate.NewLimiter(rate.Every(10*time.Minute), 100) },
-	LinkLocalExceeded:    func() *rate.Limiter { return rate.NewLimiter(rate.Every(10*time.Minute), 100) },
-	PPSExceeded:          func() *rate.Limiter { return rate.NewLimiter(rate.Every(10*time.Minute), 320) },
+// statInsights maps an allowance stat to the eks_insight published while any
+// interface exceeds it. A stat that isn't here reports a Warning only.
+var statInsights = map[string]monitor.Insight{
+	LinkLocalExceeded: {
+		Type:   insightTypeNetworkAllowanceExceeded,
+		Reason: insightReasonLinkLocal,
+	},
+}
+
+// allowanceThreshold is the rate of allowance-exceeded packets above which an
+// interface is reported as exceeding that allowance: more than count packets
+// per window.
+type allowanceThreshold struct {
+	count  int
+	window time.Duration
+}
+
+// exceededBy reports whether delta packets over elapsed is above the threshold.
+// The rate is measured over the time that actually passed, since a delayed check
+// covers more than one tick and the first one after startup jitter covers less.
+func (threshold allowanceThreshold) exceededBy(delta int, elapsed time.Duration) bool {
+	// multiplicative equiavlent of delta/elapsed > count/window, avoids divide-by-zero gates
+	return delta > 0 && float64(delta)*float64(threshold.window) > float64(threshold.count)*float64(elapsed)
+}
+
+// statThresholds is the rate at which each allowance stat is reported.
+var statThresholds = map[string]allowanceThreshold{
+	BandwidthInExceeded:  {count: 180, window: 10 * time.Minute},
+	BandwidthOutExceeded: {count: 100, window: 10 * time.Minute},
+	ConntrackExceeded:    {count: 100, window: 10 * time.Minute},
+	LinkLocalExceeded:    {count: 100, window: 10 * time.Minute},
+	PPSExceeded:          {count: 320, window: 10 * time.Minute},
 }
 
 type compoundStatKey string
@@ -737,25 +777,40 @@ func (m *ethtoolMonitor) logSkippedENAInterface(interfaceName, driver string, er
 	}
 	m.driverLookupLogged[interfaceName] = true
 }
-
+ 
 // ethtoolStatsReader returns ethtool stats keyed by interface name. A non-nil
 // error may accompany partial results for the interfaces that succeeded.
 type ethtoolStatsReader func() (map[string]map[string]int, error)
 
 // ethtoolTickHandler returns the periodic handler that runs the ethtool check
-// on each tick. The monitor is created once so its stat cache and rate
-// limiters persist across ticks; otherwise every reading looks like the first
-// and allowance-exceeded spikes are never detected.
-func ethtoolTickHandler(mgr monitor.Manager, log logr.Logger, readStats ethtoolStatsReader) func(time.Time) error {
-	m := makeEthtoolMonitor(mgr)
-	m.log = log
-	return func(time.Time) error { return m.handleEthtool(readStats) }
+// on each tick.
+func ethtoolTickHandler(ctx context.Context, m *ethtoolMonitor, readStats ethtoolStatsReader) func(time.Time) error {
+	return func(time.Time) error { return m.handleEthtool(ctx, readStats) }
 }
 
-func (m *ethtoolMonitor) handleEthtool(readStats ethtoolStatsReader) error {
+func (m *ethtoolMonitor) handleEthtool(ctx context.Context, readStats ethtoolStatsReader) error {
 	statsByInterface, merr := readStats()
+	if len(statsByInterface) == 0 && merr != nil {
+		return merr
+	}
+	// every interface is read on each tick, so the insights reported here are
+	// all of the ones its stats show. every other insight is cleared,
+	// including one only an interface that's gone, or whose stats couldn't be
+	// read, was exceeding, since neither can show that it still is.
+	// the insights are about the node, so one is active while any interface
+	// shows it
+	exceeding := map[monitor.Insight]bool{}
 	for interfaceName, stats := range statsByInterface {
-		merr = errors.Join(merr, m.checkEthtool(interfaceName, stats), m.checkENAResets(interfaceName, stats))
+		found, err := m.checkEthtool(interfaceName, stats)
+		merr = errors.Join(merr, err, m.checkENAResets(interfaceName, stats))
+		for _, insight := range found {
+			exceeding[insight] = true
+		}
+	}
+	// reconciling every insight a stat could report, rather than only the
+	// ones reported, is what clears the ones that recovered
+	for _, insight := range statInsights {
+		m.manager.SetInsight(insight, exceeding[insight])
 	}
 	return merr
 }
@@ -789,16 +844,17 @@ func readEthtoolStats() (_ map[string]map[string]int, merr error) {
 }
 
 // checkEthtool checks whether the allowance exceeded metrics from ethtool are
-// breached at an unhealthy rate.
+// breached at an unhealthy rate, returning the insight in statInsights of each
+// breached stat that has one.
 // Warnings are reported at most once per reasons.AllowanceExceededReNotifyInterval for
 // each interface; all stats exceeded on the reporting tick are included.
-func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int) (merr error) {
+func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int) (exceeding []monitor.Insight, merr error) {
 	now := m.now()
 	// an interface without a tracker has never fired a Warning, so it may
 	// notify right away. trackers are only created once a Warning is sent.
 	tracker, tracked := m.notified[interfaceName]
 	shouldNotify, sent := !tracked || tracker.ShouldNotify(struct{}{}, now), false
-	for statKey, rateLimiterConstructor := range statLimiterConstructors {
+	for statKey, threshold := range statThresholds {
 		if statValue, ok := stats[statKey]; ok {
 			cacheKey := makeCompoundStatKey(interfaceName, statKey)
 			if statCache, ok := m.statExceededCache[cacheKey]; ok {
@@ -806,7 +862,13 @@ func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int
 				// node. reporting when they increase or are non-zero gets pretty noisy and
 				// doesn't directly indicate any issues. instead, the approach here is to only
 				// emit the event when there is a noticeable spike in the exceeded stats.
-				if exceededCntDelta := statValue - statCache.recorded; !statCache.rateLimiter.AllowN(now, exceededCntDelta) && shouldNotify {
+				exceededCntDelta := statValue - statCache.recorded
+				spiked := threshold.exceededBy(exceededCntDelta, now.Sub(statCache.recordedAt))
+				// the insight follows the spike itself, bypassing the throttling on warnings
+				if insight, ok := statInsights[statKey]; ok && spiked {
+					exceeding = append(exceeding, insight)
+				}
+				if spiked && shouldNotify {
 					if err := m.manager.Notify(context.TODO(),
 						statReasons[statKey].
 							Builder().
@@ -819,15 +881,15 @@ func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int
 						sent = true
 					}
 				}
-				statCache.recorded = statValue
+				statCache.recorded, statCache.recordedAt = statValue, now
 			} else {
 				// if we're seeing this for the first time, populate the map
 				// with a new entry but don't process the value. this prevents
 				// reporting a spike when the agent is deployed to a long
 				// running node.
 				statCacheEntry := statTracker{
-					recorded:    statValue,
-					rateLimiter: rateLimiterConstructor(),
+					recorded:   statValue,
+					recordedAt: now,
 				}
 				m.statExceededCache[cacheKey] = &statCacheEntry
 			}
@@ -841,7 +903,7 @@ func (m *ethtoolMonitor) checkEthtool(interfaceName string, stats map[string]int
 		}
 		tracker.Notified(struct{}{}, now)
 	}
-	return merr
+	return exceeding, merr
 }
 
 // checkENAResets reports ENADriverReset when an ENA reset counter has
