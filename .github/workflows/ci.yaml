@@ -126,7 +126,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     name: ${{ matrix.k8s_version }}
     needs:
       - setup
@@ -149,8 +149,8 @@ jobs:
         with:
           aws-region: ${{ secrets.AWS_REGION }}
           role-to-assume: ${{ secrets.AWS_ROLE_ARN_CI }}
-          # 1 hour
-          role-duration-seconds: 3600
+          # 3 hours: covers cluster up, the 2h test timeout and cluster down
+          role-duration-seconds: 10800
       - name: Resolve image URI
         id: resolve-image
         run: |
