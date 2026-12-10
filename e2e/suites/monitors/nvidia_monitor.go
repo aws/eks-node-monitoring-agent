@@ -212,8 +212,7 @@ func dcgmServerRequiresInjectionOptIn(ctx context.Context, t *testing.T, cfg *en
 	out, err := execInPod(ctx, cfg, dcgmPod, []string{"dcgmi", "--version"})
 	match := dcgmiVersionPattern.FindStringSubmatch(out)
 	if err != nil || match == nil {
-		t.Logf("could not read the dcgm-server DCGM version: %v\n%s", err, out)
-		return false
+		t.Fatalf("cannot tell whether dcgm-server must reject DCGM injection, because its DCGM version could not be read: %v\n%s", err, out)
 	}
 	major, _ := strconv.Atoi(match[1])
 	minor, _ := strconv.Atoi(match[2])
