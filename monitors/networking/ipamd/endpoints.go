@@ -28,14 +28,19 @@ const (
 	EnvIntrospectionAddress = "IPAMD_INTROSPECTION_ADDRESS"
 )
 
+// Address returns the introspection API address (host:port), shared so other
+// callers resolve the env override the same way as the endpoint client.
+func Address() string {
+	if address := os.Getenv(EnvIntrospectionAddress); address != "" {
+		return address
+	}
+	return DefaultAddress
+}
+
 // introspectionBaseURL builds the API base URL, keeping the scheme and path
 // internal so the env override stays address-shaped (host:port).
 func introspectionBaseURL() string {
-	address := os.Getenv(EnvIntrospectionAddress)
-	if address == "" {
-		address = DefaultAddress
-	}
-	return "http://" + address + "/v1/"
+	return "http://" + Address() + "/v1/"
 }
 
 func GetEndpoint(endpoint string) (*datastore.ENIInfos, error) {

@@ -98,6 +98,8 @@ nodeAgent:
   ipamdIntrospectionAddress: "169.254.1.1:61679"
 ```
 
+Outside Auto Mode the IPAMD liveness check reads the introspection port, so `DISABLE_INTROSPECTION=true` in the VPC CNI makes it report `IPAMDNotRunning` even though ipamd is running.
+
 ### Config File Format
 
 The agent reads a YAML config file mounted at `/etc/nma/config.yaml`. Omitted monitors default to enabled.
