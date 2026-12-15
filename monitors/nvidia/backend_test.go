@@ -164,8 +164,8 @@ func TestRegister_nvml(t *testing.T) {
 
 	assert.Equal(t, nvmlConfig{gracePeriod: dcgmClientInializationGracePeriod, powerThresholdWatts: 900, instanceInfo: info}, got,
 		"the NVML checks get the grace period, the configured power threshold and the instance type lookup")
-	assert.ElementsMatch(t, []time.Duration{30 * time.Second, nvml.PolicyInterval, nvml.DevicesInterval, nvml.HealthInterval}, ticks.asked(),
-		"each NVML check runs at its own interval")
+	assert.ElementsMatch(t, []time.Duration{30 * time.Second, nvml.PolicyInterval, nvml.DevicesInterval, nvml.HealthInterval, gpuDirectCheckInterval}, ticks.asked(),
+		"each NVML check, and the GPUDirect RDMA check, runs at its own interval")
 	assert.Zero(t, dcgmClient.reconciles.Load(), "the DCGM client is never started")
 }
 
