@@ -11,7 +11,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
-	"github.com/aws/eks-node-monitoring-agent/monitors/networking/ipamd"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/probe"
 )
@@ -45,7 +44,7 @@ func (m *NetworkingMonitor) ipamdProbeSpec() (apiprobe.Spec, bool) {
 		// systemd unit, so it is reached on its introspection port.
 		liveness = apiprobe.Check{
 			Transport:    apiprobe.TransportHTTPLoopback,
-			Address:      ipamd.Address(),
+			Address:      config.IpamdIntrospectionAddress(),
 			Path:         "/v1/ipamd-env-settings",
 			ReasonOnFail: "IPAMDNotRunning",
 		}

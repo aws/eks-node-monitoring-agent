@@ -39,6 +39,7 @@ import (
 	"github.com/aws/eks-node-monitoring-agent/pkg/diagnostic"
 	"github.com/aws/eks-node-monitoring-agent/pkg/manager"
 	"github.com/aws/eks-node-monitoring-agent/pkg/monitor/registry"
+	"github.com/aws/eks-node-monitoring-agent/pkg/util/captureguard"
 
 	// Import monitor packages to trigger auto-registration via init()
 	_ "github.com/aws/eks-node-monitoring-agent/monitors/kernel"
@@ -209,7 +210,9 @@ func run() error {
 	// the worker drains it. The worker reads NodeDiagnostics through the
 	// manager's cached client.
 	captureCh := make(chan manager.CaptureRequest, 4)
-	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(), logger.WithName("auto-log-capture"))
+	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(),
+		config.ToHostPath("/run/eks-node-monitoring-agent/auto-log-capture-cooldown.json"),
+		logger.WithName("auto-log-capture"))
 	if err := mgr.Add(crmanager.RunnableFunc(captureWorker.Start)); err != nil {
 		logger.Error(err, "failed to add auto log capture worker")
 		return err
@@ -427,7 +430,8 @@ func run() error {
 
 	// Initialize and register NodeDiagnostic controller for log collection
 	logger.Info("initializing node diagnostic controller")
-	diagnosticController := controllers.NewNodeDiagnosticController(mgr.GetClient(), hostname, runtimeContext)
+	guard := &captureguard.Guard{}
+	diagnosticController := controllers.NewNodeDiagnosticController(mgr.GetClient(), hostname, runtimeContext, guard)
 	if err := diagnosticController.Register(ctx, mgr); err != nil {
 		logger.Error(err, "failed to register diagnostic controller")
 		return err

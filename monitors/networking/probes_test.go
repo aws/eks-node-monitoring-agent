@@ -12,7 +12,6 @@ import (
 	"github.com/go-logr/logr"
 
 	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
-	"github.com/aws/eks-node-monitoring-agent/monitors/networking/ipamd"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/probe"
 )
@@ -64,7 +63,7 @@ func TestIPAMDProbeSpec_NonAuto(t *testing.T) {
 func TestIPAMDProbeSpec_NonAutoIntrospectionAddressOverride(t *testing.T) {
 	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
 	t.Run("loopback is used", func(t *testing.T) {
-		t.Setenv(ipamd.EnvIntrospectionAddress, "127.0.0.1:12345")
+		t.Setenv(config.IPAMD_INTROSPECTION_ADDRESS_ENV, "127.0.0.1:12345")
 		spec, ok := mon.ipamdProbeSpec()
 		if !ok || spec.Checks.Liveness.Address != "127.0.0.1:12345" {
 			t.Fatalf("expected the override address, got %+v", spec)
@@ -74,7 +73,7 @@ func TestIPAMDProbeSpec_NonAutoIntrospectionAddressOverride(t *testing.T) {
 		}
 	})
 	t.Run("link-local fails validation", func(t *testing.T) {
-		t.Setenv(ipamd.EnvIntrospectionAddress, "169.254.1.1:61679")
+		t.Setenv(config.IPAMD_INTROSPECTION_ADDRESS_ENV, "169.254.1.1:61679")
 		spec, ok := mon.ipamdProbeSpec()
 		if !ok {
 			t.Fatal("expected a spec")
