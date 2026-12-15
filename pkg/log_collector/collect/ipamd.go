@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 )
 
 type IPAMD struct{}
@@ -30,12 +32,14 @@ func (m IPAMD) Collect(acc *Accessor) error {
 	}
 
 	for _, entry := range introspectionDataPoints {
-		if resp, err := collectEndpoint("http://localhost:61679/v1/", entry); err != nil {
+		if resp, err := collectEndpoint(config.IpamdIntrospectionURL(), entry); err != nil {
 			merr = errors.Join(merr, err)
 		} else {
 			merr = errors.Join(merr, acc.WriteOutput(fmt.Sprintf("ipamd/%s.json", entry), resp))
 		}
 	}
+	// the VPC CNI always serves metrics on :61678, even when introspection is rebound:
+	// https://github.com/aws/amazon-vpc-cni-k8s/blob/298969901c6cd167fb650579bbcf4b6ff78cbc68/utils/prometheusmetrics/prometheusmetrics.go#L241
 	if resp, err := collectEndpoint("http://localhost:61678/", "metrics"); err != nil {
 		merr = errors.Join(merr, err)
 	} else {
@@ -109,6 +113,7 @@ func collectEndpoint(host string, entry string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
