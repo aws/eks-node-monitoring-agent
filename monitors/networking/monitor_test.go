@@ -965,7 +965,7 @@ func TestCheckIPAMD_CacheExpiry(t *testing.T) {
 	}
 
 	// This should not panic even if cache entry "expires" between checks
-	err := mon.checkIPAMD(true)
+	err := mon.checkIPAMD()
 	assert.NoError(t, err)
 }
 
@@ -1065,7 +1065,7 @@ func TestCheckIPAMD_DetectsInconsistentIP(t *testing.T) {
 	}
 	mon.Register(ctx, mockManager)
 
-	assert.NoError(t, mon.checkIPAMD(true))
+	assert.NoError(t, mon.checkIPAMD())
 	select {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

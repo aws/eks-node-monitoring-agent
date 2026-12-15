@@ -23,23 +23,26 @@ func withVPCCNIPod(t *testing.T, installed bool) {
 	t.Helper()
 	dir := t.TempDir()
 	if installed {
-		if err := os.MkdirAll(filepath.Join(dir, "kube-system_aws-node-12345", "aws-vpc-cni-init"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		addVPCCNIPod(t, dir)
 	}
 	orig := config.PodLogsDirPath
 	config.PodLogsDirPath = dir
 	t.Cleanup(func() { config.PodLogsDirPath = orig })
 }
 
-func TestProbeSpecs_NonAutoIPAMDLiveness(t *testing.T) {
-	withVPCCNIPod(t, true)
-	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-	specs := mon.probeSpecs()
-	if len(specs) != 1 {
-		t.Fatalf("expected exactly the IPAMD probe, got %+v", specs)
+func addVPCCNIPod(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "kube-system_aws-node-12345", "aws-vpc-cni-init"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	spec := specs[0]
+}
+
+func TestIPAMDProbeSpec_NonAuto(t *testing.T) {
+	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
+	spec, ok := mon.ipamdProbeSpec()
+	if !ok {
+		t.Fatal("expected the IPAMD probe")
+	}
 	live := spec.Checks.Liveness
 	if spec.Subsystem != "ipamd" || live.ReasonOnFail != "IPAMDNotRunning" {
 		t.Errorf("unexpected identity: %+v", spec)
@@ -58,152 +61,168 @@ func TestProbeSpecs_NonAutoIPAMDLiveness(t *testing.T) {
 	}
 }
 
-func TestProbeSpecs_NonAutoIntrospectionAddressOverride(t *testing.T) {
-	withVPCCNIPod(t, true)
+func TestIPAMDProbeSpec_NonAutoIntrospectionAddressOverride(t *testing.T) {
 	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
 	t.Run("loopback is used", func(t *testing.T) {
 		t.Setenv(ipamd.EnvIntrospectionAddress, "127.0.0.1:12345")
-		specs := mon.probeSpecs()
-		if len(specs) != 1 || specs[0].Checks.Liveness.Address != "127.0.0.1:12345" {
-			t.Fatalf("expected the override address, got %+v", specs)
+		spec, ok := mon.ipamdProbeSpec()
+		if !ok || spec.Checks.Liveness.Address != "127.0.0.1:12345" {
+			t.Fatalf("expected the override address, got %+v", spec)
 		}
-		if err := probe.Validate(specs[0]); err != nil {
+		if err := probe.Validate(spec); err != nil {
 			t.Errorf("spec is invalid: %v", err)
 		}
 	})
-	t.Run("link-local yields no probe", func(t *testing.T) {
+	t.Run("link-local fails validation", func(t *testing.T) {
 		t.Setenv(ipamd.EnvIntrospectionAddress, "169.254.1.1:61679")
-		if specs := mon.probeSpecs(); len(specs) != 0 {
-			t.Fatalf("expected no probes for a non-loopback address, got %+v", specs)
+		spec, ok := mon.ipamdProbeSpec()
+		if !ok {
+			t.Fatal("expected a spec")
+		}
+		if err := probe.Validate(spec); err == nil {
+			t.Fatal("expected a non-loopback address to fail validation, so Register skips the probe")
 		}
 	})
 }
 
-func TestProbeSpecs_NonAutoNoProbeWithoutIPAMD(t *testing.T) {
-	t.Run("Hybrid", func(t *testing.T) {
-		withVPCCNIPod(t, true)
-		rc := &config.RuntimeContext{}
-		rc.AddTags(config.Hybrid)
-		mon := NewNetworkingMonitor(WithRuntimeContext(rc))
-		if specs := mon.probeSpecs(); len(specs) != 0 {
-			t.Fatalf("expected no probes on Hybrid, got %+v", specs)
-		}
-	})
-	t.Run("VPCCNINotInstalled", func(t *testing.T) {
-		withVPCCNIPod(t, false)
-		mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-		if specs := mon.probeSpecs(); len(specs) != 0 {
-			t.Fatalf("expected no probes without the VPC CNI, got %+v", specs)
-		}
-	})
+func TestIPAMDProbeSpec_NoProbeOnHybrid(t *testing.T) {
+	rc := &config.RuntimeContext{}
+	rc.AddTags(config.Hybrid)
+	mon := NewNetworkingMonitor(WithRuntimeContext(rc))
+	if spec, ok := mon.ipamdProbeSpec(); ok {
+		t.Fatalf("expected no probe on Hybrid, got %+v", spec)
+	}
 }
 
-func TestProbeSpecs_AutoModeIPAMDLiveness(t *testing.T) {
+func TestIPAMDProbeSpec_AutoMode(t *testing.T) {
 	rc := &config.RuntimeContext{}
 	rc.AddTags(config.EKSAuto)
 	mon := NewNetworkingMonitor(WithRuntimeContext(rc))
 
-	specs := mon.probeSpecs()
-	if len(specs) != 1 {
-		t.Fatalf("expected exactly the IPAMD probe on Auto Mode, got %+v", specs)
+	spec, ok := mon.ipamdProbeSpec()
+	if !ok {
+		t.Fatal("expected the IPAMD probe on Auto Mode")
 	}
-	spec := specs[0]
 	if spec.Subsystem != "ipamd" || spec.Checks.Liveness.ReasonOnFail != "IPAMDNotRunning" {
 		t.Errorf("unexpected identity: %+v", spec)
 	}
 	if spec.Checks.Liveness.Transport != apiprobe.TransportSystemdDBus || spec.Checks.Liveness.Address != "ipamd.service" {
 		t.Errorf("unexpected liveness check: %+v", spec.Checks.Liveness)
 	}
-
 	// Auto Mode keeps the shorter threshold on purpose: ipamd is a systemd
 	// unit there and rarely restarts, so a real outage should surface fast.
 	if spec.Interval.Duration != 30*time.Second || spec.FailureThreshold != 3 ||
 		spec.RecoveryThreshold != 4 || spec.StartupGracePeriod.Duration != 5*time.Minute {
 		t.Errorf("unexpected timing: %+v", spec)
 	}
-
-	// Every shipped spec must pass the same startup validation the runner
-	// applies, including the reason taxonomy lookup.
 	if err := probe.Validate(spec); err != nil {
 		t.Errorf("shipped probe spec is invalid: %v", err)
 	}
 }
 
-func TestStartProbes_RetriesUntilVPCCNIAppears(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "absent")
-	orig := config.PodLogsDirPath
-	t.Cleanup(func() { config.PodLogsDirPath = orig })
-	// An unreadable logs dir is an error, which must be retried, not final.
-	config.PodLogsDirPath = dir
-	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var started atomic.Int32
-	if err := mon.startProbes(ctx, 10*time.Millisecond, func(apiprobe.Spec) error {
-		started.Add(1)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if started.Load() != 0 {
-		t.Fatal("probe started before the VPC CNI appeared")
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "kube-system_aws-node-1", "aws-vpc-cni-init"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for started.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if got := started.Load(); got != 1 {
-		t.Fatalf("expected the probe to start exactly once, got %d", got)
+func TestVPCCNIInstalled(t *testing.T) {
+	for _, installed := range []bool{true, false} {
+		withVPCCNIPod(t, installed)
+		mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
+		if got := mon.vpcCNIInstalled(); got != installed {
+			t.Errorf("vpcCNIInstalled() = %v, want %v", got, installed)
+		}
 	}
 }
 
-func TestProbeSpecs_UnsupportedAddressLoggedOnce(t *testing.T) {
-	withVPCCNIPod(t, true)
-	t.Setenv(ipamd.EnvIntrospectionAddress, "169.254.1.1:61679")
+func TestWaitForVPCCNI(t *testing.T) {
+	t.Run("retries until aws-node appears", func(t *testing.T) {
+		// An unreadable logs dir is an error, which must be retried, not final.
+		dir := filepath.Join(t.TempDir(), "absent")
+		orig := config.PodLogsDirPath
+		config.PodLogsDirPath = dir
+		t.Cleanup(func() { config.PodLogsDirPath = orig })
+		mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
+
+		found := make(chan bool, 1)
+		go func() { found <- mon.waitForVPCCNI(context.Background(), 10*time.Millisecond) }()
+		select {
+		case <-found:
+			t.Fatal("returned before the VPC CNI appeared")
+		case <-time.After(50 * time.Millisecond):
+		}
+		addVPCCNIPod(t, dir)
+		select {
+		case ok := <-found:
+			if !ok {
+				t.Fatal("expected the VPC CNI to be found")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not find the VPC CNI after it appeared")
+		}
+	})
+	t.Run("stops when the context ends", func(t *testing.T) {
+		withVPCCNIPod(t, false)
+		mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if mon.waitForVPCCNI(ctx, 10*time.Millisecond) {
+			t.Fatal("expected false without the VPC CNI")
+		}
+	})
+}
+
+func TestIPAMDResultFilter(t *testing.T) {
+	refused := probe.Result{Outcome: probe.OutcomeUnhealthy, Detail: "connection refused", Refused: true}
+	answered := probe.Result{Outcome: probe.OutcomeUnhealthy, Detail: "500 Internal Server Error"}
+	healthy := probe.Result{Outcome: probe.OutcomeHealthy}
+	for _, tc := range []struct {
+		name         string
+		cniInstalled bool
+		running      bool
+		runningErr   error
+		in           probe.Result
+		want         probe.Outcome
+	}{
+		{name: "healthy passes through", cniInstalled: true, in: healthy, want: probe.OutcomeHealthy},
+		{name: "an error response passes through", cniInstalled: true, running: true, in: answered, want: probe.OutcomeUnhealthy},
+		{name: "VPC CNI removed", cniInstalled: false, in: refused, want: probe.OutcomeUnknown},
+		{name: "introspection off or moved", cniInstalled: true, running: true, in: refused, want: probe.OutcomeUnknown},
+		{name: "ipamd not running", cniInstalled: true, running: false, in: refused, want: probe.OutcomeUnhealthy},
+		{name: "process check fails", cniInstalled: true, runningErr: errors.New("no /proc"), in: refused, want: probe.OutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withVPCCNIPod(t, tc.cniInstalled)
+			mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
+			mon.ipamdRunning = func() (bool, error) { return tc.running, tc.runningErr }
+			got := mon.ipamdResultFilter(context.Background(), apiprobe.Check{}, tc.in)
+			if got.Outcome != tc.want {
+				t.Errorf("outcome = %q (%s), want %q", got.Outcome, got.Detail, tc.want)
+			}
+		})
+	}
+}
+
+func TestVPCCNIInstalled_LogsCheckErrorOnce(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "absent")
+	orig := config.PodLogsDirPath
+	config.PodLogsDirPath = dir
+	t.Cleanup(func() { config.PodLogsDirPath = orig })
 	sink := &countingSink{}
 	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
 	mon.log = logr.New(sink)
+
 	for i := 0; i < 3; i++ {
-		if specs := mon.probeSpecs(); len(specs) != 0 {
-			t.Fatalf("expected no probes, got %+v", specs)
-		}
+		mon.vpcCNIInstalled()
 	}
 	if got := sink.errors.Load(); got != 1 {
-		t.Fatalf("expected one error log across repeated calls, got %d", got)
+		t.Fatalf("expected one error log across repeated failures, got %d", got)
 	}
-}
-
-func TestStartProbes_RetriesAfterStartError(t *testing.T) {
-	withVPCCNIPod(t, false)
-	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var attempts atomic.Int32
-	if err := mon.startProbes(ctx, 10*time.Millisecond, func(apiprobe.Spec) error {
-		if attempts.Add(1) < 3 {
-			return errors.New("runner failed")
-		}
-		return nil
-	}); err != nil {
+	addVPCCNIPod(t, dir)
+	if !mon.vpcCNIInstalled() {
+		t.Fatal("expected the VPC CNI to be found")
+	}
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	// The VPC CNI appears after the first start so the retry loop owns the start.
-	if err := os.MkdirAll(filepath.Join(config.PodLogsDirPath, "kube-system_aws-node-1", "aws-vpc-cni-init"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for attempts.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	// After the successful third attempt the loop must stop.
-	time.Sleep(60 * time.Millisecond)
-	if got := attempts.Load(); got != 3 {
-		t.Fatalf("expected 2 failed starts then 1 success and no more, got %d attempts", got)
+	mon.vpcCNIInstalled()
+	if got := sink.errors.Load(); got != 2 {
+		t.Fatalf("expected a new error log after the check recovered and failed again, got %d", got)
 	}
 }
 

@@ -2,9 +2,12 @@ package networking
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/process"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
@@ -20,121 +23,112 @@ import (
 // expected to raise a Fatal.
 const nonAutoIPAMDFailureThreshold = 10
 
-// probeSpecs returns the subagent health probes supervised by the networking
-// monitor for the current delivery path. Probes replace only agent-mediated
-// liveness detection; checkpoint cross-checks and configuration validation
-// remain handler-based.
-func (m *NetworkingMonitor) probeSpecs() []apiprobe.Spec {
+// vpcCNIRetryPeriod is how often a non-Auto node checks for a VPC CNI that has
+// not started yet.
+const vpcCNIRetryPeriod = 5 * time.Minute
+
+// ipamdProbeSpec returns the ipamd liveness probe for this node, and false on
+// nodes that have no ipamd.
+func (m *NetworkingMonitor) ipamdProbeSpec() (apiprobe.Spec, bool) {
 	tags := m.runtimeContext.Tags()
-	failureThreshold := 3
 	liveness := apiprobe.Check{
 		Transport:    apiprobe.TransportSystemdDBus,
 		Address:      "ipamd.service",
 		ReasonOnFail: "IPAMDNotRunning",
 	}
+	failureThreshold := 3
 	if !slices.Contains(tags, config.EKSAuto) {
-		// Hybrid nodes have no ipamd.
 		if slices.Contains(tags, config.Hybrid) {
-			return nil
+			return apiprobe.Spec{}, false
 		}
-		// The HTTP transport reports connection refused as Unhealthy, so a
-		// node running another CNI would raise a false Fatal condition.
-		_, installed, err := m.isVPCCNIInstalled()
-		if err != nil {
-			m.log.Error(err, "Could not check for the VPC CNI, skipping the ipamd probe for now")
-			return nil
-		}
-		if !installed {
-			return nil
-		}
-		// Outside Auto, ipamd runs inside the hostNetwork aws-node pod and has
-		// no systemd unit, so it is reached on its introspection port. The
-		// env settings response is small and static, and only the status code
-		// matters on a probe that runs every interval on every node.
-		failureThreshold = nonAutoIPAMDFailureThreshold
+		// Outside Auto, ipamd runs in the hostNetwork aws-node pod with no
+		// systemd unit, so it is reached on its introspection port.
 		liveness = apiprobe.Check{
 			Transport:    apiprobe.TransportHTTPLoopback,
 			Address:      ipamd.Address(),
 			Path:         "/v1/ipamd-env-settings",
 			ReasonOnFail: "IPAMDNotRunning",
 		}
+		failureThreshold = nonAutoIPAMDFailureThreshold
 	}
-	spec := apiprobe.Spec{
-		Subsystem: "ipamd",
-		Checks:    apiprobe.Checks{Liveness: liveness},
-		// Only the failure threshold differs between modes. The interval
-		// stays shared so IPAMDNotRunning is evaluated at the same pace
-		// however ipamd is reached.
+	return apiprobe.Spec{
+		Subsystem:        "ipamd",
+		Checks:           apiprobe.Checks{Liveness: liveness},
 		Interval:         metav1.Duration{Duration: 30 * time.Second},
 		FailureThreshold: failureThreshold,
 		// Clear the condition only after four healthy checks in a row, so
 		// a crash-looping ipamd that passes an occasional check between
 		// restarts does not keep resetting Auto Repair's wait.
 		RecoveryThreshold: 4,
-		// Tolerate ipamd coming up after the monitoring agent during
-		// boot: systemd ordering does not sequence the unit on Auto, and
-		// the aws-node pod may start after the agent elsewhere.
+		// Tolerate ipamd coming up after the monitoring agent during boot.
 		StartupGracePeriod: metav1.Duration{Duration: 5 * time.Minute},
-	}
-	// The override may point off loopback (e.g. a link-local bind), which the
-	// probe framework rejects. Skip the probe here so an unsupported address
-	// cannot make runner creation fail and stop the agent from starting.
-	if err := probe.Validate(spec); err != nil {
-		// probeSpecs reruns every retry tick and the address does not change
-		// within a process, so one log line is enough.
-		if m.unsupportedAddressLogged.CompareAndSwap(false, true) {
-			m.log.Error(err, "Skipping the ipamd probe because its address is not supported", "address", liveness.Address, "env", ipamd.EnvIntrospectionAddress)
-		}
-		return nil
-	}
-	return []apiprobe.Spec{spec}
+	}, true
 }
 
-// startProbes starts the probes that are ready now. On a non-Auto, non-Hybrid
-// node the aws-node pod can appear after the agent starts, so the VPC CNI
-// check repeats until a probe is returned. Without the retry a late aws-node
-// would leave ipamd unwatched until the agent restarts.
-func (m *NetworkingMonitor) startProbes(ctx context.Context, retryEvery time.Duration, start func(apiprobe.Spec) error) error {
-	specs := m.probeSpecs()
-	for _, spec := range specs {
-		if err := start(spec); err != nil {
-			return err
+// vpcCNIInstalled reports whether the VPC CNI is on this node. On a node
+// running another CNI the HTTP probe would read connection refused as a dead
+// ipamd.
+func (m *NetworkingMonitor) vpcCNIInstalled() bool {
+	_, installed, err := m.isVPCCNIInstalled()
+	if err != nil {
+		if m.vpcCNICheckFailing.CompareAndSwap(false, true) {
+			m.log.Error(err, "Could not check for the VPC CNI, will retry")
+		}
+		return false
+	}
+	if m.vpcCNICheckFailing.CompareAndSwap(true, false) {
+		m.log.Info("VPC CNI check is working again")
+	}
+	return installed
+}
+
+// ipamdResultFilter turns a closed introspection port into Unknown when ipamd
+// is not the cause: the VPC CNI was removed, or ipamd is running with its
+// introspection server off or moved (DISABLE_INTROSPECTION or
+// INTROSPECTION_BIND_ADDRESS on aws-node).
+func (m *NetworkingMonitor) ipamdResultFilter(_ context.Context, _ apiprobe.Check, result probe.Result) probe.Result {
+	if result.Outcome != probe.OutcomeUnhealthy || !result.Refused {
+		return result
+	}
+	if !m.vpcCNIInstalled() {
+		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: "the VPC CNI is not installed or could not be checked"}
+	}
+	running, err := m.ipamdRunning()
+	if err != nil {
+		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: fmt.Sprintf("checking for the ipamd process: %v", err)}
+	}
+	if running {
+		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: "ipamd is running but its introspection port is not answering; introspection may be disabled or moved on aws-node"}
+	}
+	return result
+}
+
+func ipamdProcessRunning() (bool, error) {
+	procs, err := process.Processes()
+	if err != nil {
+		return false, err
+	}
+	for _, proc := range procs {
+		if name, _ := proc.Name(); strings.Contains(name, "aws-k8s-agent") {
+			return true, nil
 		}
 	}
-	tags := m.runtimeContext.Tags()
-	if len(specs) > 0 || slices.Contains(tags, config.EKSAuto) || slices.Contains(tags, config.Hybrid) {
-		return nil
-	}
-	// A single goroutine owns the retry, so a probe is never started twice.
-	go func() {
-		ticker := time.NewTicker(retryEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			specs := m.probeSpecs()
-			if len(specs) == 0 {
-				continue
-			}
-			// Only a successful start ends the retry. A failed start may be
-			// transient, and abandoning the loop would leave ipamd unwatched
-			// until the agent restarts. Returning after success keeps this
-			// goroutine the only starter, so no second runner is created.
-			started := true
-			for _, spec := range specs {
-				if err := start(spec); err != nil {
-					m.log.Error(err, "Failed to start probe, will retry", "subsystem", spec.Subsystem)
-					started = false
-					break
-				}
-			}
-			if started {
-				return
-			}
+	return false, nil
+}
+
+// waitForVPCCNI checks for the VPC CNI every interval until it is found, and
+// returns false if ctx ends first. aws-node can start after this agent.
+func (m *NetworkingMonitor) waitForVPCCNI(ctx context.Context, every time.Duration) bool {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
 		}
-	}()
-	return nil
+		if m.vpcCNIInstalled() {
+			return true
+		}
+	}
 }

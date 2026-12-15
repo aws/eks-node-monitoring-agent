@@ -25,7 +25,6 @@ import (
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/api/monitor/resource"
-	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
 	"github.com/aws/eks-node-monitoring-agent/monitors/networking/corefile"
 	"github.com/aws/eks-node-monitoring-agent/monitors/networking/efa"
 	toolexec "github.com/aws/eks-node-monitoring-agent/monitors/networking/exec"
@@ -69,15 +68,15 @@ type NetworkingMonitor struct {
 	manager            monitor.Manager
 	ctrdRuntimeService cri.RuntimeService
 	criIPCache         cache.Store // containerID -> IP and metadata
-	vpcCNIPodID        string      // fast-path match in isVPCCNIInstalled; always empty since the process scan that set it was removed
 	interfaceCache     cache.Store
 	log                logr.Logger
-	// unsupportedAddressLogged limits the unsupported ipamd probe address
-	// error to one log line per process.
-	unsupportedAddressLogged atomic.Bool
-	exec                     osext.Exec
-	runtimeContext           *config.RuntimeContext
-	allowedIPTablesChains    []string
+	// ipamdRunning reports whether the ipamd process is running. Injectable
+	// for tests.
+	ipamdRunning          func() (bool, error)
+	vpcCNICheckFailing    atomic.Bool
+	exec                  osext.Exec
+	runtimeContext        *config.RuntimeContext
+	allowedIPTablesChains []string
 	// excludedInterfaceNameRegexps holds compiled regexps. Interfaces whose
 	// name matches any of these are skipped during InterfaceNotUp /
 	// InterfaceNotRunning checks.
@@ -195,6 +194,7 @@ func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
 		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
 		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
+		ipamdRunning:         ipamdProcessRunning,
 	}
 	m.getIPState = m.readIPState
 
@@ -294,15 +294,28 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 	// Subagent health probes (IPAMD liveness). Runners emit
 	// through this monitor's manager, so probe findings surface under the
 	// NetworkingReady condition like any handler-derived condition.
-	if err := m.startProbes(ctx, 5*time.Minute, func(spec apiprobe.Spec) error {
-		runner, err := probe.NewRunner(spec, mgr, m.log)
-		if err != nil {
-			return err
+	if spec, ok := m.ipamdProbeSpec(); ok {
+		auto := slices.Contains(m.runtimeContext.Tags(), config.EKSAuto)
+		var opts []probe.Option
+		if !auto {
+			opts = append(opts, probe.WithResultFilter(m.ipamdResultFilter))
 		}
-		go runner.Start(ctx)
-		return nil
-	}); err != nil {
-		return err
+		runner, err := probe.NewRunner(spec, mgr, m.log, opts...)
+		switch {
+		case err != nil:
+			// An IPAMD_INTROSPECTION_ADDRESS off loopback fails validation.
+			// Skip the probe rather than fail Register, which stops the agent.
+			m.log.Error(err, "Skipping the ipamd probe", "env", ipamd.EnvIntrospectionAddress)
+		case auto:
+			go runner.Start(ctx)
+		default:
+			installed := m.vpcCNIInstalled()
+			go func() {
+				if installed || m.waitForVPCCNI(ctx, vpcCNIRetryPeriod) {
+					_ = runner.Start(ctx)
+				}
+			}()
+		}
 	}
 
 	// NPA (Network Policy Agent) D-Bus state monitoring (crash-loop + not-running) — Auto Mode only.
@@ -396,11 +409,11 @@ func (m *NetworkingMonitor) handleIPAMDLogs(line string) error {
 
 func (m *NetworkingMonitor) handleIPAMD() error {
 	// Liveness of ipamd is owned by the IPAMD probe registered in
-	// probeSpecs; only the checkpoint/CRI cross-check runs here.
-	return m.checkIPAMD(true)
+	// ipamdProbeSpec; only the checkpoint/CRI cross-check runs here.
+	return m.checkIPAMD()
 }
 
-func (m *NetworkingMonitor) checkIPAMD(ipamdRunning bool) error {
+func (m *NetworkingMonitor) checkIPAMD() error {
 	// To ensure that pods haven't been incorrectly assigned IPs, we discover all containers and their assigned IPs
 	// as per the IPAMD checkpoint file, and cross-verify with the IPs assigned per the CRI.
 	checkpointData, err := ipamd.GetCheckpoint()
@@ -1368,9 +1381,6 @@ func (m *NetworkingMonitor) isVPCCNIInstalled() (string, bool, error) {
 	for _, path := range dirs {
 		// this is only a first filter as it may match other pods, e.g. the aws-node-termination-handler
 		if strings.Contains(path.Name(), "_aws-node-") {
-			if path.Name() == m.vpcCNIPodID {
-				return path.Name(), true, nil
-			}
 			candidatePodIDs = append(candidatePodIDs, path.Name())
 		}
 	}
