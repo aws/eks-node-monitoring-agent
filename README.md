@@ -98,7 +98,7 @@ nodeAgent:
   ipamdIntrospectionAddress: "169.254.1.1:61679"
 ```
 
-Outside Auto Mode the IPAMD liveness check reads the introspection port, so `DISABLE_INTROSPECTION=true` in the VPC CNI makes it report `IPAMDNotRunning` even though ipamd is running.
+Outside Auto Mode the IPAMD liveness check reads this address, and only a loopback address is supported: with a non-loopback address such as the example above, the check is skipped. If ipamd is running but nothing answers on the port, for example with `DISABLE_INTROSPECTION=true` in the VPC CNI or an `INTROSPECTION_BIND_ADDRESS` this setting doesn't match, the check is skipped rather than reporting `IPAMDNotRunning`, so ipamd liveness isn't monitored on that node.
 
 ### Config File Format
 
