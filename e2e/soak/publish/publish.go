@@ -76,6 +76,10 @@ const (
 // maxDatumsPerCall stays under the PutMetricData limit of 1000 metrics.
 const maxDatumsPerCall = 500
 
+// maxPendingLatencies bounds the start latencies kept across failed churn
+// publishes: about half an hour of churn at the default rate.
+const maxPendingLatencies = 4096
+
 // PutMetricDataAPI is the CloudWatch API the publisher uses.
 type PutMetricDataAPI interface {
 	PutMetricData(ctx context.Context, in *cloudwatch.PutMetricDataInput, opts ...func(*cloudwatch.Options)) (*cloudwatch.PutMetricDataOutput, error)
@@ -86,6 +90,10 @@ type Publisher struct {
 	api       PutMetricDataAPI
 	stage     string
 	lastChurn churn.Stats
+	// pendingLatencies are start latencies from churn publishes that failed.
+	// The churner hands each latency over only once, so they're kept and sent
+	// with the next publish instead of being lost.
+	pendingLatencies []time.Duration
 }
 
 // New returns a Publisher for the given pipeline stage (e.g. "beta").
@@ -134,14 +142,15 @@ func (p *Publisher) PublishChurn(ctx context.Context, stats churn.Stats, now tim
 		p.datum(ChurnPodsNeverReady, float64(stats.NeverReady-prev.NeverReady), now, pool),
 		p.datum(ChurnInFlight, float64(stats.InFlight), now, pool),
 	}
-	if len(stats.StartLatencies) > 0 {
+	latencies := append(p.pendingLatencies, stats.StartLatencies...)
+	if len(latencies) > 0 {
 		set := &cwtypes.StatisticSet{
-			Minimum:     aws.Float64(stats.StartLatencies[0].Seconds()),
-			Maximum:     aws.Float64(stats.StartLatencies[0].Seconds()),
+			Minimum:     aws.Float64(latencies[0].Seconds()),
+			Maximum:     aws.Float64(latencies[0].Seconds()),
 			Sum:         aws.Float64(0),
-			SampleCount: aws.Float64(float64(len(stats.StartLatencies))),
+			SampleCount: aws.Float64(float64(len(latencies))),
 		}
-		for _, l := range stats.StartLatencies {
+		for _, l := range latencies {
 			v := l.Seconds()
 			*set.Sum += v
 			*set.Minimum = min(*set.Minimum, v)
@@ -154,10 +163,14 @@ func (p *Publisher) PublishChurn(ctx context.Context, stats churn.Stats, now tim
 		data = append(data, d)
 	}
 	if err := p.put(ctx, data); err != nil {
+		// the counters recover on their own, since the next publish's delta
+		// is taken from the last successful one. The latencies don't.
+		p.pendingLatencies = latencies[max(0, len(latencies)-maxPendingLatencies):]
 		return err
 	}
 	p.lastChurn = stats
 	p.lastChurn.StartLatencies = nil
+	p.pendingLatencies = nil
 	return nil
 }
 

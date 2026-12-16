@@ -145,6 +145,40 @@ func TestPublishChurnRetriesDeltaAfterFailure(t *testing.T) {
 	assert.Equal(t, 240.0, aws.ToFloat64(created.Value), "a failed publish must not drop its interval")
 }
 
+func TestPublishChurnKeepsLatenciesAfterFailure(t *testing.T) {
+	cw := &fakeCloudWatch{err: errors.New("throttled")}
+	p := New(cw, "beta")
+	ctx := context.Background()
+	require.Error(t, p.PublishChurn(ctx, churn.Stats{Created: 120, StartLatencies: []time.Duration{2 * time.Second, 6 * time.Second}}, now))
+
+	cw.err, cw.calls = nil, nil
+	require.NoError(t, p.PublishChurn(ctx, churn.Stats{Created: 240, StartLatencies: []time.Duration{4 * time.Second}}, now.Add(time.Minute)))
+	latency := find(t, cw.data(), ChurnPodStartLatency, map[string]string{"Stage": "beta", "Pool": "churn"})
+	assert.Equal(t, 3.0, aws.ToFloat64(latency.StatisticValues.SampleCount), "the failed minute's latencies are sent with the next one")
+	assert.Equal(t, 12.0, aws.ToFloat64(latency.StatisticValues.Sum))
+	assert.Equal(t, 2.0, aws.ToFloat64(latency.StatisticValues.Minimum))
+	assert.Equal(t, 6.0, aws.ToFloat64(latency.StatisticValues.Maximum))
+
+	cw.calls = nil
+	require.NoError(t, p.PublishChurn(ctx, churn.Stats{Created: 360}, now.Add(2*time.Minute)))
+	for _, d := range cw.data() {
+		assert.NotEqual(t, ChurnPodStartLatency, aws.ToString(d.MetricName), "sent latencies aren't sent again")
+	}
+}
+
+func TestPublishChurnBoundsPendingLatencies(t *testing.T) {
+	cw := &fakeCloudWatch{err: errors.New("throttled")}
+	p := New(cw, "beta")
+	batch := make([]time.Duration, 1000)
+	for i := range batch {
+		batch[i] = time.Second
+	}
+	for range 10 {
+		require.Error(t, p.PublishChurn(context.Background(), churn.Stats{StartLatencies: batch}, now))
+	}
+	assert.Len(t, p.pendingLatencies, maxPendingLatencies, "a long outage can't grow memory without bound")
+}
+
 func TestPublishResult(t *testing.T) {
 	stageDims := map[string]string{"Stage": "beta"}
 	for name, tc := range map[string]struct {

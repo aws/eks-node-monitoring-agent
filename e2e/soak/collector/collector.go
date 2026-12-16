@@ -17,6 +17,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -71,8 +72,11 @@ var agentMetrics = map[string]string{
 	"go_threads":                    Threads,
 }
 
+// The agent as installed by the chart or the EKS add-on. The other soak
+// packages use these too, so they're defined once here.
 const (
 	DefaultAgentNamespace = "kube-system"
+	DefaultAgentDaemonSet = "eks-node-monitoring-agent"
 	DefaultAgentContainer = "eks-node-monitoring-agent"
 	DefaultAgentSelector  = "app.kubernetes.io/name=eks-node-monitoring-agent"
 	// DefaultMetricsPort matches the chart's --metrics-address=:8003.
@@ -136,10 +140,16 @@ type Config struct {
 	// instead of blocking the collector. The API server treats the proxy
 	// subresource as long-running and doesn't time it out itself.
 	SampleTimeout time.Duration
+	// Concurrency is how many agents are sampled at once, so a few hung
+	// agents delay a collection by about one SampleTimeout, not one each.
+	Concurrency int
 }
 
 // DefaultSampleTimeout is the per-request timeout for sampling.
 const DefaultSampleTimeout = 15 * time.Second
+
+// DefaultConcurrency samples a soak cluster's agents in one or two rounds.
+const DefaultConcurrency = 10
 
 // Errors is returned by Collect when some agents couldn't be sampled; it
 // holds one error per agent pod that failed.
@@ -156,6 +166,7 @@ func DefaultConfig() Config {
 		Container:     DefaultAgentContainer,
 		MetricsPort:   DefaultMetricsPort,
 		SampleTimeout: DefaultSampleTimeout,
+		Concurrency:   DefaultConcurrency,
 	}
 }
 
@@ -190,22 +201,46 @@ func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
 		pools[node.Name] = node.Labels[workload.PoolLabel]
 	}
 
-	var samples []Sample
-	var errs Errors
+	var scheduled []*corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Spec.NodeName == "" || pod.DeletionTimestamp != nil {
+		if pod.Spec.NodeName != "" && pod.DeletionTimestamp == nil {
+			scheduled = append(scheduled, pod)
+		}
+	}
+
+	// each goroutine writes only its own index, so the results keep the pod
+	// list's order and need no lock.
+	results := make([]Sample, len(scheduled))
+	failures := make([]error, len(scheduled))
+	var g errgroup.Group
+	g.SetLimit(max(c.cfg.Concurrency, 1))
+	for i, pod := range scheduled {
+		g.Go(func() error {
+			podCtx, cancel := c.withTimeout(ctx)
+			defer cancel()
+			sample, err := c.sample(podCtx, pod)
+			if err != nil {
+				// one agent's failure doesn't stop the others, so it's
+				// recorded rather than returned to the group.
+				failures[i] = fmt.Errorf("sampling %s on %s: %w", pod.Name, pod.Spec.NodeName, err)
+				return nil
+			}
+			sample.Pool = pools[pod.Spec.NodeName]
+			results[i] = sample
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	var samples []Sample
+	var errs Errors
+	for i := range scheduled {
+		if failures[i] != nil {
+			errs = append(errs, failures[i])
 			continue
 		}
-		podCtx, cancel := c.withTimeout(ctx)
-		sample, err := c.sample(podCtx, pod)
-		cancel()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("sampling %s on %s: %w", pod.Name, pod.Spec.NodeName, err))
-			continue
-		}
-		sample.Pool = pools[pod.Spec.NodeName]
-		samples = append(samples, sample)
+		samples = append(samples, results[i])
 	}
 	if len(errs) > 0 {
 		return samples, errs

@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/aws/eks-node-monitoring-agent/e2e/soak/analysis"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/collector"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/publish"
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/workload"
@@ -281,20 +282,15 @@ func (c *Checker) eligible(pod *corev1.Pod, now time.Time) (agent, string) {
 func rssID(i int) string { return fmt.Sprintf("rss%d", i) }
 func wsID(i int) string  { return fmt.Sprintf("ws%d", i) }
 
-type point struct {
-	t time.Time
-	v float64
-}
-
 // read fetches each agent's anonymous RSS and working set.
-func (c *Checker) read(ctx context.Context, agents []agent, now time.Time) (map[string][]point, error) {
+func (c *Checker) read(ctx context.Context, agents []agent, now time.Time) (map[string][]analysis.Point, error) {
 	var queries []cwtypes.MetricDataQuery
 	for i, a := range agents {
 		queries = append(queries,
 			c.query(rssID(i), collector.ContainerRSS, a),
 			c.query(wsID(i), collector.WorkingSet, a))
 	}
-	out := map[string][]point{}
+	out := map[string][]analysis.Point{}
 	for start := 0; start < len(queries); start += maxQueriesPerCall {
 		in := &cloudwatch.GetMetricDataInput{
 			StartTime:         aws.Time(now.Add(-c.cfg.MaxHistory)),
@@ -311,7 +307,7 @@ func (c *Checker) read(ctx context.Context, agents []agent, now time.Time) (map[
 				id := aws.ToString(res.Id)
 				for j := range res.Timestamps {
 					if j < len(res.Values) {
-						out[id] = append(out[id], point{res.Timestamps[j], res.Values[j]})
+						out[id] = append(out[id], analysis.Point{Time: res.Timestamps[j], Value: res.Values[j]})
 					}
 				}
 			}
@@ -348,7 +344,7 @@ func (c *Checker) query(id, signal string, a agent) cwtypes.MetricDataQuery {
 }
 
 // fit computes one agent's long-term slope and time to OOM.
-func (c *Checker) fit(a agent, rss, ws []point, now time.Time) publish.LongTermNode {
+func (c *Checker) fit(a agent, rss, ws []analysis.Point, now time.Time) publish.LongTermNode {
 	n := publish.LongTermNode{Node: a.node, Pool: a.pool, From: a.from}
 	rss = since(rss, a.from)
 	// gaps (a stalled controller, a sampling outage) shrink the data; insist
@@ -366,7 +362,7 @@ func (c *Checker) fit(a agent, rss, ws []point, now time.Time) publish.LongTermN
 	// the slope is fitted on anonymous memory, which a leak grows and the
 	// kernel can't reclaim. The headroom is measured on the working set,
 	// which is what the memory limit is enforced against.
-	n.SlopeBytesPerHour = slopePerHour(rss)
+	n.SlopeBytesPerHour = analysis.SlopePerHour(rss)
 	n.WorkingSetBytes = mean(recent)
 	n.LimitBytes = a.limit
 	n.HoursToOOM = math.Inf(1)
@@ -380,39 +376,20 @@ func (c *Checker) fit(a agent, rss, ws []point, now time.Time) publish.LongTermN
 	return n
 }
 
-func since(points []point, from time.Time) []point {
-	var out []point
+func since(points []analysis.Point, from time.Time) []analysis.Point {
+	var out []analysis.Point
 	for _, p := range points {
-		if !p.t.Before(from) {
+		if !p.Time.Before(from) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func mean(points []point) float64 {
+func mean(points []analysis.Point) float64 {
 	var sum float64
 	for _, p := range points {
-		sum += p.v
+		sum += p.Value
 	}
 	return sum / float64(len(points))
-}
-
-// slopePerHour is the least-squares slope of points, in units per hour.
-func slopePerHour(points []point) float64 {
-	t0 := points[0].t
-	var n, sumX, sumY, sumXY, sumXX float64
-	for _, p := range points {
-		x := p.t.Sub(t0).Hours()
-		n++
-		sumX += x
-		sumY += p.v
-		sumXY += x * p.v
-		sumXX += x * x
-	}
-	denom := n*sumXX - sumX*sumX
-	if denom == 0 {
-		return 0
-	}
-	return (n*sumXY - sumX*sumY) / denom
 }

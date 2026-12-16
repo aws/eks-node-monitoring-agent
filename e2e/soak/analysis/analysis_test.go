@@ -395,3 +395,16 @@ func TestParseThresholdsValidation(t *testing.T) {
 	_, err = ParseThresholds([]byte("medianWindow: 1h\nminTrendWindow: 90m\n"))
 	assert.ErrorContains(t, err, "at least twice")
 }
+
+func TestSlopePerHour(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var line []Point
+	for i := range 13 {
+		at := t0.Add(time.Duration(i) * 10 * time.Minute)
+		line = append(line, Point{Time: at, Value: 100 + 3*at.Sub(t0).Hours()})
+	}
+	assert.InDelta(t, 3.0, SlopePerHour(line), 1e-9)
+	assert.Zero(t, SlopePerHour(nil))
+	assert.Zero(t, SlopePerHour(line[:1]), "one point has no slope")
+	assert.Zero(t, SlopePerHour([]Point{{Time: t0, Value: 1}, {Time: t0, Value: 5}}), "points at one time have no slope")
+}

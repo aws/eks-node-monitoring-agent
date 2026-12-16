@@ -10,13 +10,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/aws/eks-node-monitoring-agent/e2e/soak/collector"
 )
 
 func agentDaemonSet(image string, status appsv1.DaemonSetStatus) *appsv1.DaemonSet {
 	return &appsv1.DaemonSet{
-		ObjectMeta: metav1.ObjectMeta{Name: DefaultAgentDaemonSet, Namespace: "kube-system", Generation: 2},
+		ObjectMeta: metav1.ObjectMeta{Name: collector.DefaultAgentDaemonSet, Namespace: "kube-system", Generation: 2},
 		Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: DefaultAgentContainer, Image: image}},
+			Containers: []corev1.Container{{Name: collector.DefaultAgentContainer, Image: image}},
 		}}},
 		Status: status,
 	}
@@ -42,7 +44,7 @@ func TestDaemonSetRollout(t *testing.T) {
 		"nothing scheduled": {ds: agentDaemonSet(image, appsv1.DaemonSetStatus{ObservedGeneration: 2}), image: image, contains: "no agent pods"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := DaemonSetRollout{Client: fake.NewClientset(tc.ds), Namespace: "kube-system", Name: DefaultAgentDaemonSet, Container: DefaultAgentContainer}
+			r := DaemonSetRollout{Client: fake.NewClientset(tc.ds), Namespace: "kube-system", Name: collector.DefaultAgentDaemonSet, Container: collector.DefaultAgentContainer}
 			done, detail, err := r.RolledOut(context.Background(), tc.image)
 			require.NoError(t, err)
 			assert.Equal(t, tc.done, done)
@@ -51,7 +53,7 @@ func TestDaemonSetRollout(t *testing.T) {
 	}
 
 	t.Run("missing daemonset", func(t *testing.T) {
-		r := DaemonSetRollout{Client: fake.NewClientset(), Namespace: "kube-system", Name: DefaultAgentDaemonSet, Container: DefaultAgentContainer}
+		r := DaemonSetRollout{Client: fake.NewClientset(), Namespace: "kube-system", Name: collector.DefaultAgentDaemonSet, Container: collector.DefaultAgentContainer}
 		done, detail, err := r.RolledOut(context.Background(), image)
 		require.NoError(t, err)
 		assert.False(t, done)
@@ -61,10 +63,10 @@ func TestDaemonSetRollout(t *testing.T) {
 
 func TestDaemonSetDesiredAgents(t *testing.T) {
 	ds := agentDaemonSet(image, appsv1.DaemonSetStatus{DesiredNumberScheduled: 11})
-	n, err := DaemonSetRollout{Client: fake.NewClientset(ds), Namespace: "kube-system", Name: DefaultAgentDaemonSet}.DesiredAgents(context.Background())
+	n, err := DaemonSetRollout{Client: fake.NewClientset(ds), Namespace: "kube-system", Name: collector.DefaultAgentDaemonSet}.DesiredAgents(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 11, n)
 
-	_, err = DaemonSetRollout{Client: fake.NewClientset(), Namespace: "kube-system", Name: DefaultAgentDaemonSet}.DesiredAgents(context.Background())
+	_, err = DaemonSetRollout{Client: fake.NewClientset(), Namespace: "kube-system", Name: collector.DefaultAgentDaemonSet}.DesiredAgents(context.Background())
 	assert.Error(t, err, "a missing DaemonSet is an error, so the window fails rather than expecting zero agents")
 }

@@ -9,11 +9,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-const (
-	DefaultAgentDaemonSet = "eks-node-monitoring-agent"
-	DefaultAgentContainer = "eks-node-monitoring-agent"
-)
-
 // DaemonSetRollout checks the agent DaemonSet's rollout status.
 type DaemonSetRollout struct {
 	Client    kubernetes.Interface

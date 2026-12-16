@@ -146,9 +146,10 @@ func (r Result) Has(checks ...Check) bool {
 	return false
 }
 
-type point struct {
-	t time.Time
-	v float64
+// Point is one value of a signal at a time.
+type Point struct {
+	Time  time.Time
+	Value float64
 }
 
 // Analyze checks the samples taken in the window.
@@ -273,9 +274,9 @@ func (r *Result) checkNode(node string, samples []collector.Sample, trendStart t
 	}
 
 	// trend checks only look at post-warm-up samples, and need enough of them.
-	trend := map[string][]point{}
+	trend := map[string][]Point{}
 	for signal, points := range series {
-		i := sort.Search(len(points), func(i int) bool { return !points[i].t.Before(trendStart) })
+		i := sort.Search(len(points), func(i int) bool { return !points[i].Time.Before(trendStart) })
 		trend[signal] = points[i:]
 	}
 	if span := spanOf(trend); span < th.MinTrendWindow.Duration {
@@ -288,7 +289,7 @@ func (r *Result) checkNode(node string, samples []collector.Sample, trendStart t
 		if len(points) < 2 {
 			continue
 		}
-		slope := slopePerHour(points)
+		slope := SlopePerHour(points)
 		r.summarize(signal, func(s *SignalSummary) { s.MaxSlopePerHour = max(s.MaxSlopePerHour, slope) })
 		limit := th.SlopePerHour[signal]
 		if slope > limit.AsApproximateFloat64() {
@@ -353,45 +354,49 @@ func restartsInWindow(samples []collector.Sample) (restarts, oomKills int) {
 	return restarts, oomKills
 }
 
-func seriesBySignal(samples []collector.Sample) map[string][]point {
-	series := map[string][]point{}
+func seriesBySignal(samples []collector.Sample) map[string][]Point {
+	series := map[string][]Point{}
 	for _, s := range samples {
 		for signal, v := range s.Values {
-			series[signal] = append(series[signal], point{s.Time, v})
+			series[signal] = append(series[signal], Point{Time: s.Time, Value: v})
 		}
 	}
 	return series
 }
 
 // spanOf is the longest time covered by any signal's points.
-func spanOf(series map[string][]point) time.Duration {
+func spanOf(series map[string][]Point) time.Duration {
 	var span time.Duration
 	for _, points := range series {
 		if len(points) > 1 {
-			span = max(span, points[len(points)-1].t.Sub(points[0].t))
+			span = max(span, points[len(points)-1].Time.Sub(points[0].Time))
 		}
 	}
 	return span
 }
 
-func maxValue(points []point) float64 {
-	m := points[0].v
+func maxValue(points []Point) float64 {
+	m := points[0].Value
 	for _, p := range points[1:] {
-		m = max(m, p.v)
+		m = max(m, p.Value)
 	}
 	return m
 }
 
-// slopePerHour is the least-squares slope of points, in units per hour.
-func slopePerHour(points []point) float64 {
-	t0 := points[0].t
+// SlopePerHour is the least-squares slope of points, in units per hour. It
+// returns 0 for fewer than two distinct times.
+func SlopePerHour(points []Point) float64 {
+	if len(points) == 0 {
+		return 0
+	}
+	t0 := points[0].Time
 	var n, sumX, sumY, sumXY, sumXX float64
 	for _, p := range points {
-		x := p.t.Sub(t0).Hours()
+		x := p.Time.Sub(t0).Hours()
 		n++
 		sumX += x
-		sumY += p.v
-		sumXY += x * p.v
+		sumY += p.Value
+		sumXY += x * p.Value
 		sumXX += x * x
 	}
 	denom := n*sumXX - sumX*sumX
@@ -402,17 +407,17 @@ func slopePerHour(points []point) float64 {
 }
 
 // firstLastMedians returns the medians of the first and last window of points.
-func firstLastMedians(points []point, window time.Duration) (first, last float64, ok bool) {
+func firstLastMedians(points []Point, window time.Duration) (first, last float64, ok bool) {
 	if len(points) < 2 {
 		return 0, 0, false
 	}
 	var head, tail []float64
 	for _, p := range points {
-		if p.t.Sub(points[0].t) <= window {
-			head = append(head, p.v)
+		if p.Time.Sub(points[0].Time) <= window {
+			head = append(head, p.Value)
 		}
-		if points[len(points)-1].t.Sub(p.t) <= window {
-			tail = append(tail, p.v)
+		if points[len(points)-1].Time.Sub(p.Time) <= window {
+			tail = append(tail, p.Value)
 		}
 	}
 	return median(head), median(tail), true

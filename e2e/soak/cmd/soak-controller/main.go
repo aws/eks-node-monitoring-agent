@@ -169,8 +169,8 @@ func run(ctx context.Context, log *slog.Logger) error {
 		controller.DaemonSetRollout{
 			Client:    kube,
 			Namespace: collector.DefaultAgentNamespace,
-			Name:      controller.DefaultAgentDaemonSet,
-			Container: controller.DefaultAgentContainer,
+			Name:      collector.DefaultAgentDaemonSet,
+			Container: collector.DefaultAgentContainer,
 		},
 		churner,
 		log,

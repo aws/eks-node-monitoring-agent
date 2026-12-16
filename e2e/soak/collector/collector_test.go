@@ -3,6 +3,9 @@ package collector
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/aws/eks-node-monitoring-agent/e2e/soak/workload"
@@ -188,4 +192,86 @@ func TestCollectTimesOutHungAgent(t *testing.T) {
 	assert.ErrorIs(t, errs[0], context.DeadlineExceeded)
 	require.Len(t, samples, 1, "the other agents are still sampled")
 	assert.Equal(t, "nma-a", samples[0].Pod)
+}
+
+// countingFetcher records how many agents are sampled at once.
+type countingFetcher struct {
+	fakeFetcher
+	inFlight, peak atomic.Int32
+	delay          time.Duration
+}
+
+func (f *countingFetcher) AgentMetrics(ctx context.Context, pod *corev1.Pod, port int) ([]byte, error) {
+	n := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		p := f.peak.Load()
+		if n <= p || f.peak.CompareAndSwap(p, n) {
+			break
+		}
+	}
+	select {
+	case <-time.After(f.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return f.fakeFetcher.AgentMetrics(ctx, pod, port)
+}
+
+func TestCollectSamplesInParallelUpToTheLimit(t *testing.T) {
+	var objs []runtime.Object
+	fetcher := &countingFetcher{
+		fakeFetcher: fakeFetcher{agent: map[string]string{}, cadvisor: map[string]string{}},
+		delay:       100 * time.Millisecond,
+	}
+	for i := range 12 {
+		pod, nodeName := fmt.Sprintf("nma-%d", i), fmt.Sprintf("node-%d", i)
+		objs = append(objs, agentPod(pod, nodeName, 0, ""), node(nodeName, workload.SoakPool))
+		fetcher.agent[pod] = agentMetricsText
+		fetcher.cadvisor[nodeName] = strings.ReplaceAll(cadvisorText, `pod="nma-a"`, fmt.Sprintf("pod=%q", pod))
+	}
+	client := fake.NewClientset(objs...)
+	cfg := DefaultConfig()
+	cfg.Concurrency = 4
+	start := time.Now()
+	samples, err := New(client, fetcher, cfg).Collect(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, samples, 12)
+	assert.Equal(t, int32(4), fetcher.peak.Load(), "at most Concurrency agents are sampled at once")
+	// 12 agents at 4 at a time is 3 rounds of 100ms, not 12.
+	assert.Less(t, time.Since(start), 1200*time.Millisecond)
+
+	pods, err := client.CoreV1().Pods(DefaultAgentNamespace).List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	var want, got []string
+	for _, p := range pods.Items {
+		want = append(want, p.Name)
+	}
+	for _, s := range samples {
+		got = append(got, s.Pod)
+	}
+	assert.Equal(t, want, got, "samples keep the pod list's order")
+}
+
+func TestCollectHungAgentsCostOneTimeout(t *testing.T) {
+	client := fake.NewClientset(
+		agentPod("nma-a", "node-a", 0, ""), node("node-a", workload.SoakPool),
+		agentPod("nma-hung-1", "node-b", 0, ""), node("node-b", workload.SoakPool),
+		agentPod("nma-hung-2", "node-c", 0, ""), node("node-c", workload.SoakPool),
+		agentPod("nma-hung-3", "node-d", 0, ""), node("node-d", workload.SoakPool),
+	)
+	fetcher := fakeFetcher{
+		agent:    map[string]string{"nma-a": agentMetricsText},
+		cadvisor: map[string]string{"node-a": cadvisorText},
+		hang:     map[string]bool{"nma-hung-1": true, "nma-hung-2": true, "nma-hung-3": true},
+	}
+	cfg := DefaultConfig()
+	cfg.SampleTimeout = 300 * time.Millisecond
+	start := time.Now()
+	samples, err := New(client, fetcher, cfg).Collect(context.Background())
+	assert.Less(t, time.Since(start), 2*cfg.SampleTimeout, "hung agents time out together, not one after another")
+	var errs Errors
+	require.ErrorAs(t, err, &errs)
+	assert.Len(t, errs, 3)
+	require.Len(t, samples, 1)
 }
