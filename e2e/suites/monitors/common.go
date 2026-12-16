@@ -44,6 +44,12 @@ var privilegedContext = corev1.SecurityContext{
 // reach public ECR.
 var TestImage = "public.ecr.aws/amazonlinux/amazonlinux:2023-minimal"
 
+// AgentInstalledBySuite reports whether this suite installed the agent from its
+// own e2e manifest (--install=true). When false, the suite runs against an agent
+// installed some other way, such as the EKS add-on, whose configuration it does
+// not control.
+var AgentInstalledBySuite = true
+
 // this detection jitter is added because it seems that sometimes the detections
 // occurs in either the same or slightly offset timestamp due to minor clock
 // skew between the test host and the node.

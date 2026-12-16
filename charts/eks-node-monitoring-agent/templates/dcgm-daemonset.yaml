@@ -62,6 +62,9 @@ spec:
               value: compute,utility,compat32
             - name: NVIDIA_DISABLE_REQUIRE
               value: "true"
+            {{- with .Values.dcgmAgent.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.dcgmAgent.resizePolicy }}
           resizePolicy:
             {{- toYaml . | nindent 12 }}

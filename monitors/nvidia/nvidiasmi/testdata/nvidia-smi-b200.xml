@@ -1,0 +1,64 @@
+<?xml version="1.0" ?>
+<!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v13.dtd">
+<nvidia_smi_log>
+	<timestamp>Mon Oct 19 19:30:54 2026</timestamp>
+	<driver_version>580.178.04</driver_version>
+	<cuda_version>13.0</cuda_version>
+	<attached_gpus>2</attached_gpus>
+	<gpu id="00000000:51:00.0">
+		<product_name>NVIDIA B200</product_name>
+		<fabric>
+			<state>Completed</state>
+			<status>Success</status>
+			<cliqueId>0</cliqueId>
+			<clusterUuid>00000000-0000-0000-0000-000000000000</clusterUuid>
+			<health>
+				<summary>Healthy</summary>
+				<bandwidth>N/A</bandwidth>
+				<route_recovery_in_progress>N/A</route_recovery_in_progress>
+				<route_unhealthy>N/A</route_unhealthy>
+				<access_timeout_recovery>False</access_timeout_recovery>
+				<incorrect_configuration>N/A</incorrect_configuration>
+				<partition_assigned>N/A</partition_assigned>
+			</health>
+		</fabric>
+		<processes>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>71046</pid>
+				<type>C</type>
+				<process_name>python</process_name>
+				<used_memory>730 MiB</used_memory>
+			</process_info>
+		</processes>
+	</gpu>
+	<gpu id="00000000:52:00.0">
+		<product_name>NVIDIA B200</product_name>
+		<fabric>
+			<state>Completed</state>
+			<status>Success</status>
+			<cliqueId>0</cliqueId>
+			<clusterUuid>00000000-0000-0000-0000-000000000000</clusterUuid>
+			<health>
+				<summary>Healthy</summary>
+				<bandwidth>N/A</bandwidth>
+				<route_recovery_in_progress>N/A</route_recovery_in_progress>
+				<route_unhealthy>N/A</route_unhealthy>
+				<access_timeout_recovery>False</access_timeout_recovery>
+				<incorrect_configuration>N/A</incorrect_configuration>
+				<partition_assigned>N/A</partition_assigned>
+			</health>
+		</fabric>
+		<processes>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>71046</pid>
+				<type>C</type>
+				<process_name>python</process_name>
+				<used_memory>730 MiB</used_memory>
+			</process_info>
+		</processes>
+	</gpu>
+</nvidia_smi_log>

@@ -2,13 +2,17 @@ package monitors
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	nodeconditions "github.com/aws/eks-node-monitoring-agent/pkg/conditions"
+	"github.com/aws/eks-node-monitoring-agent/pkg/reasons"
+	"github.com/aws/eks-node-monitoring-agent/pkg/util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
@@ -36,16 +40,56 @@ while :; do
 done
 `
 
-// linkLocalAllowanceDetectionTimeout covers the worst case: the ethtool check
-// runs every 5 minutes (after up to 1 minute of startup jitter), and a spike
-// is only detected by comparing two readings, so one full interval must pass
-// after the flood starts plus up to another for the next tick to land.
-const linkLocalAllowanceDetectionTimeout = 11 * time.Minute
+// linkLocalAllowanceDetectionTimeout covers the worst case, a flood that starts
+// as the agent does. The agent first reads the counters up to
+// MaxTickJitter + AllowanceExceededCheckInterval after it starts, and that
+// reading only records a baseline; the next one, an interval later, is the
+// first that can report the spike. On an agent that has been running longer,
+// the next reading (at most one interval away) reports it.
+var linkLocalAllowanceDetectionTimeout = 2*reasons.AllowanceExceededCheckInterval +
+	util.MaxTickJitter(reasons.AllowanceExceededCheckInterval)
+
+// pickLinkLocalNode returns the node the LinkLocalExceeded event can show up
+// on soonest, and how long the agent will still suppress it there. A node
+// that reported any allowance-exceeded Warning in the last
+// reasons.AllowanceExceededReNotifyInterval won't report another until that window
+// ends, so the flood alone can't produce the event in time. Nodes are kept in
+// list order on ties, so with no recent Warnings the first node is used.
+func pickLinkLocalNode(nodes []corev1.Node, events []corev1.Event, now time.Time) (*corev1.Node, time.Duration) {
+	lastWarning := map[string]time.Time{}
+	for _, e := range events {
+		if e.Reason != string(nodeconditions.NetworkingReady) || !isAllowanceExceeded(e.Message) {
+			continue
+		}
+		if at := e.LastTimestamp.Time; at.After(lastWarning[e.InvolvedObject.Name]) {
+			lastWarning[e.InvolvedObject.Name] = at
+		}
+	}
+	var picked *corev1.Node
+	var pickedRemain time.Duration
+	for i := range nodes {
+		remain := max(lastWarning[nodes[i].Name].Add(reasons.AllowanceExceededReNotifyInterval).Sub(now), 0)
+		if picked == nil || remain < pickedRemain {
+			picked, pickedRemain = &nodes[i], remain
+		}
+	}
+	return picked, pickedRemain
+}
+
+func isAllowanceExceeded(message string) bool {
+	for _, r := range reasons.AllowanceExceeded {
+		if strings.HasPrefix(message, r.Template()+":") {
+			return true
+		}
+	}
+	return false
+}
 
 // NetworkingMonitor verifies the ethtool allowance-exceeded check detects
 // throttling end to end.
 func NetworkingMonitor() types.Feature {
 	var targetNode *corev1.Node
+	var suppressedFor time.Duration
 	pod := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "linklocal-flood",
@@ -78,8 +122,17 @@ func NetworkingMonitor() types.Feature {
 			if err := cfg.Client().Resources().List(ctx, &nodeList); err != nil {
 				t.Fatal(err)
 			}
-			targetNode = &nodeList.Items[0]
+			var events corev1.EventList
+			if err := cfg.Client().Resources().List(ctx, &events,
+				resources.WithFieldSelector("reason="+string(nodeconditions.NetworkingReady))); err != nil {
+				t.Fatal(err)
+			}
+			targetNode, suppressedFor = pickLinkLocalNode(nodeList.Items, events.Items, time.Now())
 			t.Logf("targeting node %q for test", targetNode.Name)
+			if suppressedFor > 0 {
+				t.Logf("every node sent an allowance-exceeded Warning recently; the agent suppresses them on %q for another %s",
+					targetNode.Name, suppressedFor.Round(time.Second))
+			}
 			pod.Spec.NodeName = targetNode.Name
 			return ctx
 		}).
@@ -98,7 +151,7 @@ func NetworkingMonitor() types.Feature {
 				eventWaiter(ctx,
 					conditions.New(cfg.Client().Resources()), targetNode,
 					startTime.Time, nodeconditions.NetworkingReady, "LinkLocalExceeded"),
-				wait.WithTimeout(linkLocalAllowanceDetectionTimeout),
+				wait.WithTimeout(linkLocalAllowanceDetectionTimeout+suppressedFor),
 				wait.WithInterval(15*time.Second),
 			); err != nil {
 				t.Fatalf("failed to verify event %q was present: %s", "LinkLocalExceeded", err)

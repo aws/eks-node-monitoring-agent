@@ -370,9 +370,14 @@ uninstall: helm-install ## Remove deployment from current cluster
 .PHONY: update-e2e-manifests
 update-e2e-manifests: helm-install ## Generate e2e agent manifest template from Helm chart
 	@echo "Generating e2e agent manifest template..."
+	@# DCGM 4.8+ rejects `dcgmi test --inject` unless nv-hostengine runs with
+	@# DCGM_ENABLE_INJECTION_APIS=1. The e2e NvidiaMonitor tests inject GPU faults,
+	@# so enable it here only; the chart default leaves injection off.
 	@$(HELM) template eks-node-monitoring-agent charts/eks-node-monitoring-agent \
 		--namespace kube-system \
-		--include-crds | \
+		--include-crds \
+		--set 'dcgmAgent.env[0].name=DCGM_ENABLE_INJECTION_APIS' \
+		--set-string 'dcgmAgent.env[0].value=1' | \
 		sed 's|image: .*/eks/eks-node-monitoring-agent.*|image: {{ .Image }}|' > e2e/setup/manifests/agent.tpl.yaml
 	@echo "Generated e2e/setup/manifests/agent.tpl.yaml"
 
@@ -385,7 +390,7 @@ build-e2e: ## Build e2e test binary
 
 .PHONY: e2e
 e2e: update-e2e-manifests build-e2e ## Build and run e2e tests against the current cluster context
-	$(OUTPUT_BIN)/eks-node-monitoring-agent.test --test.v --test.timeout 60m --install=true --image=$(IMAGE_URI) $(ARGS)
+	$(OUTPUT_BIN)/eks-node-monitoring-agent.test --test.v --test.timeout 120m --install=true --image=$(IMAGE_URI) $(ARGS)
 
 # =============================================================================
 # Release Target
