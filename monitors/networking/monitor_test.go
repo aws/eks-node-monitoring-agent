@@ -1571,6 +1571,171 @@ func TestEFADriverNotLoadedCheck(t *testing.T) {
 	})
 }
 
+func TestEFADeviceHealthCheck(t *testing.T) {
+	u := func(v uint64) *uint64 { return &v }
+	device := func(name string, noCompletion, keepAlive, cmdsErr uint64) efa.EFADeviceHealth {
+		return efa.EFADeviceHealth{Device: name, NoCompletionCmds: u(noCompletion), KeepAliveRcvd: u(keepAlive), CmdsErr: u(cmdsErr)}
+	}
+	drain := func(mgr *mockManager) []monitor.Condition {
+		var got []monitor.Condition
+		for len(mgr.res) > 0 {
+			got = append(got, <-mgr.res)
+		}
+		return got
+	}
+	check := func(t *testing.T, mon *NetworkingMonitor, now time.Time, devices ...efa.EFADeviceHealth) {
+		t.Helper()
+		require.NoError(t, mon.checkEFADeviceHealth(context.TODO(), devices, now))
+	}
+
+	t.Run("HealthyDeviceIsNotReported", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		for i := uint64(0); i < 5; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 100+i*300, 2))
+		}
+		assert.Empty(t, drain(mgr))
+	})
+
+	t.Run("FirstReadingIsOnlyRecorded", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		check(t, mon, time.Now(), device("rdmap0s31", 3, 100, 2))
+		assert.Empty(t, drain(mgr), "commands left unanswered before the agent started should not be reported")
+	})
+
+	t.Run("ReportsUnansweredCommandRightAway", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		check(t, mon, now, device("rdmap0s31", 1, 400, 5))
+		got := drain(mgr)
+		require.Len(t, got, 1)
+		assert.Equal(t, "EFADeviceUnresponsive", got[0].Reason)
+		assert.Equal(t, monitor.SeverityWarning, got[0].Severity)
+		assert.Equal(t, "EFA device unresponsive: rdmap0s31: no_completion_cmds increased from 0 to 1, cmds_err increased from 2 to 5", got[0].Message)
+	})
+
+	t.Run("ReportsStalledKeepAliveAfterConsecutiveChecks", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		for i := 1; i < efaKeepAliveStalledThreshold; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+			assert.Empty(t, drain(mgr), "check %d should not report yet", i)
+		}
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		got := drain(mgr)
+		require.Len(t, got, 1)
+		assert.Equal(t, "EFA device unresponsive: rdmap0s31: keep_alive_rcvd stopped at 100", got[0].Message)
+	})
+
+	t.Run("CmdsErrAloneIsNotReported", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		for i := uint64(0); i < 4; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 100+i*300, 2+i*10))
+		}
+		assert.Empty(t, drain(mgr), "applications can cause cmds_err, so it should not be reported on its own")
+	})
+
+	t.Run("RateLimitsOngoingProblem", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		for i := 0; i < efaKeepAliveStalledThreshold; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		}
+		require.Len(t, drain(mgr), 1)
+
+		// cmds_err keeps rising on a dead device, which changes the message
+		// but should not re-send the Warning.
+		now = now.Add(5 * time.Minute)
+		check(t, mon, now, device("rdmap0s31", 0, 100, 9))
+		assert.Empty(t, drain(mgr), "an ongoing problem should wait for the re-notify interval")
+
+		now = now.Add(efaReNotifyInterval)
+		check(t, mon, now, device("rdmap0s31", 0, 100, 12))
+		assert.Len(t, drain(mgr), 1, "an ongoing problem should be sent again after the re-notify interval")
+	})
+
+	t.Run("DefersUnansweredCommandsHeldBackByReNotifyInterval", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		check(t, mon, now, device("rdmap0s31", 1, 400, 2))
+		require.Len(t, drain(mgr), 1)
+
+		now = now.Add(5 * time.Minute)
+		check(t, mon, now, device("rdmap0s31", 2, 700, 2))
+		assert.Empty(t, drain(mgr), "a second increase within the re-notify interval should be held back")
+
+		now = now.Add(efaReNotifyInterval)
+		check(t, mon, now, device("rdmap0s31", 2, 1000, 2))
+		got := drain(mgr)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0].Message, "no_completion_cmds increased from 1 to 2", "a held-back increase should be reported later, not dropped")
+	})
+
+	t.Run("RetriesAfterFailedNotify", func(t *testing.T) {
+		mon, _ := newEFATestMonitor(false)
+		failing := &failingNotifyManager{}
+		mon.manager = failing
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		require.Error(t, mon.checkEFADeviceHealth(context.TODO(), []efa.EFADeviceHealth{device("rdmap0s31", 1, 400, 2)}, now))
+
+		mgr := &mockManager{obs: observer.BaseObserver{}, res: make(chan monitor.Condition, 1)}
+		mon.manager = mgr
+		check(t, mon, now, device("rdmap0s31", 1, 700, 2))
+		got := drain(mgr)
+		require.Len(t, got, 1, "a failed Notify should be retried on the next check")
+		assert.Contains(t, got[0].Message, "no_completion_cmds increased from 0 to 1")
+	})
+
+	t.Run("CounterDecreaseStartsNewBaseline", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 5, 9000, 20))
+		// the driver reloaded and the counters started over.
+		check(t, mon, now, device("rdmap0s31", 0, 10, 0))
+		check(t, mon, now, device("rdmap0s31", 0, 310, 0))
+		assert.Empty(t, drain(mgr))
+	})
+
+	t.Run("RecoveryThenNewProblemIsReported", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		for i := 0; i < efaKeepAliveStalledThreshold; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 100, 2))
+		}
+		require.Len(t, drain(mgr), 1)
+
+		check(t, mon, now, device("rdmap0s31", 0, 400, 2)) // keep-alives resume
+		for i := 0; i < efaKeepAliveStalledThreshold; i++ {
+			check(t, mon, now, device("rdmap0s31", 0, 400, 2))
+		}
+		assert.Len(t, drain(mgr), 1, "a new problem after recovery should not wait for the old re-notify interval")
+	})
+
+	t.Run("ReportsAllAffectedDevicesInOneWarning", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		now := time.Now()
+		check(t, mon, now, device("rdmap0s31", 0, 100, 2), device("rdmap0s32", 0, 100, 2), device("rdmap0s33", 0, 100, 2))
+		check(t, mon, now, device("rdmap0s31", 1, 400, 2), device("rdmap0s32", 0, 400, 2), device("rdmap0s33", 2, 400, 2))
+		got := drain(mgr)
+		require.Len(t, got, 1)
+		assert.Equal(t, "EFA device unresponsive: rdmap0s31: no_completion_cmds increased from 0 to 1; rdmap0s33: no_completion_cmds increased from 0 to 2", got[0].Message)
+	})
+
+	t.Run("SkipsHybridNodes", func(t *testing.T) {
+		mon, mgr := newEFATestMonitor(false)
+		mon.runtimeContext.AddTags(config.Hybrid)
+		assert.NoError(t, mon.handleEFADeviceHealth(context.TODO(), time.Now()))
+		assert.Empty(t, drain(mgr))
+	})
+}
+
 func TestHandleEFADevices(t *testing.T) {
 	// setupHostRoot points the host root at a temp dir and replaces each of
 	// the given sysfs directories with a file, so reading it fails.

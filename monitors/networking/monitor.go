@@ -99,6 +99,13 @@ type NetworkingMonitor struct {
 	// efaRailCountDegradedChecks counts consecutive checks that found fewer
 	// available EFA devices than attached ones.
 	efaRailCountDegradedChecks int
+	// efaDeviceHealth is the health counter state of each EFA device, keyed
+	// by infiniband device name.
+	efaDeviceHealth map[string]*efaDeviceHealthState
+	// efaDeviceHealthNotified rate-limits the EFADeviceUnresponsive Warning,
+	// keyed by which devices have which problem, so the counts in the message
+	// changing does not re-send it.
+	efaDeviceHealthNotified *renotify.Tracker[string]
 
 	// ipRulesRecheckDelay and getIPState are overridable for tests.
 	ipRulesRecheckDelay time.Duration
@@ -192,11 +199,13 @@ func (m *NetworkingMonitor) isInterfaceExcluded(name string) bool {
 
 func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 	m := &NetworkingMonitor{
-		exec:                 osext.NewExec(config.HostRoot()),
-		runtimeContext:       config.GetRuntimeContext(),
-		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
-		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
-		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
+		exec:                    osext.NewExec(config.HostRoot()),
+		runtimeContext:          config.GetRuntimeContext(),
+		efaDriverNotified:       renotify.New[int](efaReNotifyInterval),
+		efaRailCountNotified:    renotify.New[efaRailCount](efaReNotifyInterval),
+		efaDeviceHealth:         make(map[string]*efaDeviceHealthState),
+		efaDeviceHealthNotified: renotify.New[string](efaReNotifyInterval),
+		ipRulesRecheckDelay:     defaultIPRulesRecheckDelay,
 	}
 	m.getIPState = m.readIPState
 
@@ -291,6 +300,7 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPAMD() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleMACAddressPolicy() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(now time.Time) error { return m.handleEFADevices(ctx, now) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
+		util.NewChannelHandler(func(now time.Time) error { return m.handleEFADeviceHealth(ctx, now) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 	} {
 		go handler.Start(ctx)
 	}
@@ -1512,6 +1522,127 @@ func notifyEFADevices[K comparable](ctx context.Context, manager monitor.Manager
 	// only record a sent notification so a failed Notify is retried next tick.
 	tracker.Notified(key, now)
 	return nil
+}
+
+// efaKeepAliveStalledThreshold is how many consecutive checks must find an
+// EFA device's keep_alive_rcvd unchanged before EFADeviceUnresponsive is
+// reported. A healthy device keeps sending keep-alives to the driver, so a
+// device that stops is not responding.
+const efaKeepAliveStalledThreshold = 2
+
+// efaDeviceHealthState is the health counter state of one EFA device.
+type efaDeviceHealthState struct {
+	// last is the previous reading.
+	last efa.EFADeviceHealth
+	// reportedNoCompletion is no_completion_cmds as of the last report, or the
+	// first reading. It only advances once an increase is reported, so an
+	// increase held back by the re-notify interval or a failed Notify is
+	// reported later rather than dropped.
+	reportedNoCompletion uint64
+	// keepAliveStalledChecks counts consecutive checks that found
+	// keep_alive_rcvd unchanged.
+	keepAliveStalledChecks int
+}
+
+func (m *NetworkingMonitor) handleEFADeviceHealth(ctx context.Context, now time.Time) error {
+	if slices.Contains(m.runtimeContext.Tags(), config.Hybrid) {
+		// EFA is only available on EC2 instances.
+		return nil
+	}
+	devices, err := efa.EFADeviceHealthCounters(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to read EFA device health counters: %w", err)
+	}
+	return m.checkEFADeviceHealth(ctx, devices, now)
+}
+
+// checkEFADeviceHealth reports EFADeviceUnresponsive when an EFA device left an
+// admin command unanswered (no_completion_cmds increased), or stopped sending
+// keep-alives for efaKeepAliveStalledThreshold consecutive checks. Such a
+// device can still be bound to the efa driver and have an ACTIVE port, so
+// EFARailCountMismatch counts it as available. cmds_err is included for
+// context but is not reported on its own, since applications can cause it.
+//
+// The first reading of a device is only recorded, so commands that went
+// unanswered before the agent started are not reported. The state is kept in
+// memory only, so the first reading after an agent restart is a new baseline.
+// A counter that goes down, as when the driver reloads, also starts a new
+// baseline.
+func (m *NetworkingMonitor) checkEFADeviceHealth(ctx context.Context, devices []efa.EFADeviceHealth, now time.Time) error {
+	next := make(map[string]*efaDeviceHealthState, len(devices))
+	var details, problems []string
+	reported := map[*efaDeviceHealthState]uint64{}
+	for _, device := range devices {
+		prev, seen := m.efaDeviceHealth[device.Device]
+		if !seen || efaHealthCounterDecreased(prev.last, device) {
+			next[device.Device] = &efaDeviceHealthState{last: device, reportedNoCompletion: valueOr(device.NoCompletionCmds, 0)}
+			continue
+		}
+		state := &efaDeviceHealthState{last: device, reportedNoCompletion: prev.reportedNoCompletion}
+		next[device.Device] = state
+
+		var found []string
+		if device.NoCompletionCmds != nil && *device.NoCompletionCmds > prev.reportedNoCompletion {
+			found = append(found, fmt.Sprintf("%s increased from %d to %d", "no_completion_cmds", prev.reportedNoCompletion, *device.NoCompletionCmds))
+			problems = append(problems, device.Device+":no_completion_cmds")
+			reported[state] = *device.NoCompletionCmds
+		}
+		if device.KeepAliveRcvd != nil && prev.last.KeepAliveRcvd != nil && *device.KeepAliveRcvd == *prev.last.KeepAliveRcvd {
+			state.keepAliveStalledChecks = prev.keepAliveStalledChecks + 1
+		}
+		if state.keepAliveStalledChecks >= efaKeepAliveStalledThreshold {
+			found = append(found, fmt.Sprintf("keep_alive_rcvd stopped at %d", *device.KeepAliveRcvd))
+			problems = append(problems, device.Device+":keep_alive_rcvd")
+		}
+		if len(found) == 0 {
+			continue
+		}
+		if device.CmdsErr != nil && prev.last.CmdsErr != nil && *device.CmdsErr > *prev.last.CmdsErr {
+			found = append(found, fmt.Sprintf("cmds_err increased from %d to %d", *prev.last.CmdsErr, *device.CmdsErr))
+		}
+		details = append(details, device.Device+": "+strings.Join(found, ", "))
+	}
+	// devices that are gone start from a new baseline if they come back.
+	m.efaDeviceHealth = next
+	if len(details) == 0 {
+		m.efaDeviceHealthNotified.Reset()
+		return nil
+	}
+	slices.Sort(details)
+	slices.Sort(problems)
+	key := strings.Join(problems, ",")
+	if !m.efaDeviceHealthNotified.ShouldNotify(key, now) {
+		return nil
+	}
+	if err := m.manager.Notify(ctx,
+		reasons.EFADeviceUnresponsive.
+			Builder().
+			Message("EFA device unresponsive: "+strings.Join(details, "; ")).
+			Build(),
+	); err != nil {
+		return err
+	}
+	m.efaDeviceHealthNotified.Notified(key, now)
+	for state, value := range reported {
+		state.reportedNoCompletion = value
+	}
+	return nil
+}
+
+// efaHealthCounterDecreased reports whether any health counter went down
+// between two readings, as when the efa driver reloads.
+func efaHealthCounterDecreased(prev, cur efa.EFADeviceHealth) bool {
+	decreased := func(a, b *uint64) bool { return a != nil && b != nil && *b < *a }
+	return decreased(prev.NoCompletionCmds, cur.NoCompletionCmds) ||
+		decreased(prev.KeepAliveRcvd, cur.KeepAliveRcvd) ||
+		decreased(prev.CmdsErr, cur.CmdsErr)
+}
+
+func valueOr(value *uint64, fallback uint64) uint64 {
+	if value == nil {
+		return fallback
+	}
+	return *value
 }
 
 // ~~~~ MAC Address Policy ~~~~
