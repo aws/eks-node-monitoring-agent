@@ -29,7 +29,11 @@ func (m *mockManager) Subscribe(resource.Type, []resource.Part) (<-chan string, 
 	return m.obs.Subscribe(), nil
 }
 
-func (m *mockManager) Notify(_ context.Context, c monitor.Condition) error {
+func (m *mockManager) Notify(ctx context.Context, c monitor.Condition) error {
+	// The real manager drops the condition once ctx is done.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.notifyErr != nil {
 		return m.notifyErr
 	}
@@ -365,6 +369,28 @@ func TestHandleState_SilentAgentWarnsAfterThreshold(t *testing.T) {
 				assert.Contains(t, got[0].Message, "no Corefile outcome for at least 20 minutes")
 			}
 		})
+	}
+}
+
+// hungTransport never answers, so the request ends at the scrape deadline.
+type hungTransport struct{}
+
+func (hungTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestHandleState_RegressionTimedOutScrapeStillNotifies(t *testing.T) {
+	mgr := newTestManager()
+	d, clock := newSequenceDetector(t, mgr, &readyzState{down: true})
+
+	assert.Empty(t, tickConditions(t, d, mgr))
+	*clock = clock.Add(silentThreshold)
+	d.client.Transport = hungTransport{}
+	d.timeout = 10 * time.Millisecond
+	got := tickConditions(t, d, mgr)
+	if assert.Len(t, got, 1) {
+		assert.Equal(t, reasons.CoreDNSCorefileAgentUnavailable.Template(), got[0].Reason)
 	}
 }
 
