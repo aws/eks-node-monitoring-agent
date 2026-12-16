@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	cri "k8s.io/cri-api/pkg/apis"
 	criclient "k8s.io/cri-client/pkg"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
@@ -99,6 +100,17 @@ type NetworkingMonitor struct {
 	// efaRailCountDegradedChecks counts consecutive checks that found fewer
 	// available EFA devices than attached ones.
 	efaRailCountDegradedChecks int
+	// efaAllocatableNotified rate-limits the EFADevicesNotAllocatable Warning,
+	// keyed by both counts in its message so a change in either is reported.
+	efaAllocatableNotified *renotify.Tracker[efaAllocatable]
+	// efaAllocatableShortChecks counts consecutive checks that found fewer
+	// allocatable EFA devices than available ones.
+	efaAllocatableShortChecks int
+
+	// nodeName and kubeClient read this node's status. They are set by
+	// SetNodeReader, and the checks that need them are skipped until then.
+	nodeName   string
+	kubeClient client.Client
 
 	// ipRulesRecheckDelay and getIPState are overridable for tests.
 	ipRulesRecheckDelay time.Duration
@@ -192,11 +204,12 @@ func (m *NetworkingMonitor) isInterfaceExcluded(name string) bool {
 
 func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 	m := &NetworkingMonitor{
-		exec:                 osext.NewExec(config.HostRoot()),
-		runtimeContext:       config.GetRuntimeContext(),
-		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
-		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
-		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
+		exec:                   osext.NewExec(config.HostRoot()),
+		runtimeContext:         config.GetRuntimeContext(),
+		efaDriverNotified:      renotify.New[int](efaReNotifyInterval),
+		efaRailCountNotified:   renotify.New[efaRailCount](efaReNotifyInterval),
+		efaAllocatableNotified: renotify.New[efaAllocatable](efaReNotifyInterval),
+		ipRulesRecheckDelay:    defaultIPRulesRecheckDelay,
 	}
 	m.getIPState = m.readIPState
 
@@ -1410,7 +1423,12 @@ func (m *NetworkingMonitor) handleEFADevices(ctx context.Context, now time.Time)
 	if err != nil {
 		return fmt.Errorf("failed to count active EFA devices: %w", err)
 	}
-	return m.checkEFADevices(ctx, pciDevices, activeCount, now)
+	return errors.Join(
+		m.checkEFADevices(ctx, pciDevices, activeCount, now),
+		// the allocatable check compares Kubernetes' count with the same
+		// available devices that EFARailCountMismatch counts.
+		m.checkEFAAllocatable(ctx, pciDevices.Attached, min(pciDevices.Bound, activeCount), now),
+	)
 }
 
 // checkEFADevices compares the EFA devices attached to the instance, which are

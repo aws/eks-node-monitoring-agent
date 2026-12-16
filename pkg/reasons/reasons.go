@@ -243,6 +243,10 @@ var (
 		template:        "CoreDNSCorefileValidationFailed",
 		defaultSeverity: "Warning",
 	}
+	EFADevicesNotAllocatable = ReasonMeta{
+		template:        "EFADevicesNotAllocatable",
+		defaultSeverity: "Warning",
+	}
 	EFADriverNotLoaded = ReasonMeta{
 		template:        "EFADriverNotLoaded",
 		defaultSeverity: "Fatal",
@@ -449,6 +453,7 @@ var byName = map[string]ReasonMeta{
 	"CoreDNSCorefileRevertedToBaseline":    CoreDNSCorefileRevertedToBaseline,
 	"CoreDNSCorefileRevertedToLastApplied": CoreDNSCorefileRevertedToLastApplied,
 	"CoreDNSCorefileValidationFailed":      CoreDNSCorefileValidationFailed,
+	"EFADevicesNotAllocatable":             EFADevicesNotAllocatable,
 	"EFADriverNotLoaded":                   EFADriverNotLoaded,
 	"EFAErrorMetric":                       EFAErrorMetric,
 	"EFARailCountMismatch":                 EFARailCountMismatch,

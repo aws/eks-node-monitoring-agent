@@ -293,6 +293,16 @@ func run() error {
 			}
 		}
 
+		// Give monitors that read this node's status the node name and client.
+		for _, mon := range enabledMonitors {
+			type nodeReaderConfigurable interface {
+				SetNodeReader(string, client.Client)
+			}
+			if c, ok := mon.(nodeReaderConfigurable); ok {
+				c.SetNodeReader(hostname, monitoringKubeClient)
+			}
+		}
+
 		if exprs := monitorConfig.GetExcludedInterfaceNameRegexps(); len(exprs) > 0 {
 			for _, mon := range enabledMonitors {
 				type interfaceExcludable interface {
