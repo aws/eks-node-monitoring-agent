@@ -43,10 +43,20 @@ The soak cluster must provide:
   the VPC CNI with network policy enabled.
 - The agent DaemonSet `kube-system/eks-node-monitoring-agent` serving metrics
   on `:8003`.
+- A network path from the controller pod to every node's kubelet port
+  (10250, or the port the node reports) and to the agent's `:8003`. The
+  controller reads both directly, not through the API server.
+- Kubelet serving certificates signed by the cluster CA and covering the
+  node's InternalIP, as on EKS-optimized AMIs. The controller verifies them
+  and won't skip verification.
 
 The controller's service account needs:
 
-- get/list on pods and nodes, and get on `pods/proxy` and `nodes/proxy`;
+- get/list on pods and nodes, and get on `nodes/metrics`. The kubelet
+  authorizes `/metrics/cadvisor` as `nodes/metrics`, which can only read
+  metrics. The agent's `:8003/metrics` needs no permission: it's
+  unauthenticated, bound on every node interface by the chart, and read
+  without the service-account token;
 - get on the agent DaemonSet (its image, availability and desired pod count);
 - create/delete pods and server-side apply of the namespaced workload objects
   in the soak namespace;
@@ -58,9 +68,9 @@ The controller's service account needs:
   `cloudwatch:GetMetricData` (read-only, can't be scoped) for the long-term
   leak check.
 
-`nodes/proxy` reaches the whole kubelet API, including exec into any pod on
-the node, so it amounts to node-level access. Grant it only on a dedicated
-soak cluster, never on a shared one.
+The controller doesn't use the API server's `pods/proxy` or `nodes/proxy`:
+`nodes/proxy` reaches the whole kubelet API, including exec into any pod, and
+`pods/proxy` reaches any port of any pod.
 
 ## Configuration
 

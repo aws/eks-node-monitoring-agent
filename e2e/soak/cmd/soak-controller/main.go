@@ -125,6 +125,10 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	fetcher, err := collector.NewFetcher(restCfg)
+	if err != nil {
+		return err
+	}
 	applier, err := client.New(restCfg, client.Options{})
 	if err != nil {
 		return err
@@ -164,7 +168,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 		Thresholds:       s.thresholds,
 	},
 		controller.SSMStore{API: ssm.NewFromConfig(awsCfg)},
-		collector.New(kube, collector.NewAPIServerFetcher(kube), collector.DefaultConfig()),
+		collector.New(kube, fetcher, collector.DefaultConfig()),
 		pub,
 		controller.DaemonSetRollout{
 			Client:    kube,

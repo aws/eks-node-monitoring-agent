@@ -80,8 +80,8 @@ func (f fakeFetcher) AgentMetrics(ctx context.Context, pod *corev1.Pod, port int
 	return []byte(f.agent[pod.Name]), nil
 }
 
-func (f fakeFetcher) CadvisorMetrics(_ context.Context, node string) ([]byte, error) {
-	return []byte(f.cadvisor[node]), nil
+func (f fakeFetcher) CadvisorMetrics(_ context.Context, node *corev1.Node) ([]byte, error) {
+	return []byte(f.cadvisor[node.Name]), nil
 }
 
 func agentPod(name, node string, restarts int32, lastReason string) *corev1.Pod {
@@ -274,4 +274,13 @@ func TestCollectHungAgentsCostOneTimeout(t *testing.T) {
 	require.ErrorAs(t, err, &errs)
 	assert.Len(t, errs, 3)
 	require.Len(t, samples, 1)
+}
+
+func TestCollectReportsAPodOnAnUnlistedNode(t *testing.T) {
+	client := fake.NewClientset(agentPod("nma-a", "node-gone", 0, ""))
+	fetcher := fakeFetcher{agent: map[string]string{"nma-a": agentMetricsText}}
+	_, err := New(client, fetcher, DefaultConfig()).Collect(context.Background())
+	var errs Errors
+	require.ErrorAs(t, err, &errs)
+	assert.ErrorContains(t, errs[0], "node-gone isn't in the node list")
 }

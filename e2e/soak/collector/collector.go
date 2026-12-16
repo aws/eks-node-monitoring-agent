@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -94,39 +93,12 @@ type Sample struct {
 	Values map[string]float64
 }
 
-// Fetcher retrieves raw Prometheus text from the cluster.
+// Fetcher retrieves raw Prometheus text from the cluster. See NewFetcher.
 type Fetcher interface {
 	// AgentMetrics returns the agent pod's /metrics output.
 	AgentMetrics(ctx context.Context, pod *corev1.Pod, port int) ([]byte, error)
 	// CadvisorMetrics returns the node's kubelet /metrics/cadvisor output.
-	CadvisorMetrics(ctx context.Context, node string) ([]byte, error)
-}
-
-// apiServerProxy fetches metrics through the API server's pod and node proxy,
-// so no agent or kubelet port has to be reachable from the collector.
-type apiServerProxy struct {
-	client kubernetes.Interface
-}
-
-// NewAPIServerFetcher returns a Fetcher that proxies through the API server.
-// The caller needs get on pods/proxy and nodes/proxy.
-func NewAPIServerFetcher(client kubernetes.Interface) Fetcher {
-	return apiServerProxy{client: client}
-}
-
-func (f apiServerProxy) AgentMetrics(ctx context.Context, pod *corev1.Pod, port int) ([]byte, error) {
-	return f.client.CoreV1().RESTClient().Get().
-		Namespace(pod.Namespace).Resource("pods").
-		Name(pod.Name + ":" + strconv.Itoa(port)).
-		SubResource("proxy").Suffix("metrics").
-		DoRaw(ctx)
-}
-
-func (f apiServerProxy) CadvisorMetrics(ctx context.Context, node string) ([]byte, error) {
-	return f.client.CoreV1().RESTClient().Get().
-		Resource("nodes").Name(node).
-		SubResource("proxy").Suffix("metrics", "cadvisor").
-		DoRaw(ctx)
+	CadvisorMetrics(ctx context.Context, node *corev1.Node) ([]byte, error)
 }
 
 // Config selects the agent pods to sample.
@@ -135,10 +107,10 @@ type Config struct {
 	Selector    string
 	Container   string
 	MetricsPort int
-	// SampleTimeout bounds each API request, so an agent that accepts the
-	// connection and never answers becomes a sampling error on its node
-	// instead of blocking the collector. The API server treats the proxy
-	// subresource as long-running and doesn't time it out itself.
+	// SampleTimeout bounds sampling one agent (its /metrics and its node's
+	// cAdvisor), so an agent or kubelet that accepts the connection and never
+	// answers becomes a sampling error on its node instead of blocking the
+	// collector. The HTTP clients have no timeout of their own.
 	SampleTimeout time.Duration
 	// Concurrency is how many agents are sampled at once, so a few hung
 	// agents delay a collection by about one SampleTimeout, not one each.
@@ -196,9 +168,9 @@ func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing nodes: %w", err)
 	}
-	pools := make(map[string]string, len(nodes.Items))
-	for _, node := range nodes.Items {
-		pools[node.Name] = node.Labels[workload.PoolLabel]
+	byName := make(map[string]*corev1.Node, len(nodes.Items))
+	for i := range nodes.Items {
+		byName[nodes.Items[i].Name] = &nodes.Items[i]
 	}
 
 	var scheduled []*corev1.Pod
@@ -219,14 +191,14 @@ func (c *Collector) Collect(ctx context.Context) ([]Sample, error) {
 		g.Go(func() error {
 			podCtx, cancel := c.withTimeout(ctx)
 			defer cancel()
-			sample, err := c.sample(podCtx, pod)
+			sample, err := c.sample(podCtx, pod, byName[pod.Spec.NodeName])
 			if err != nil {
 				// one agent's failure doesn't stop the others, so it's
 				// recorded rather than returned to the group.
 				failures[i] = fmt.Errorf("sampling %s on %s: %w", pod.Name, pod.Spec.NodeName, err)
 				return nil
 			}
-			sample.Pool = pools[pod.Spec.NodeName]
+			sample.Pool = byName[pod.Spec.NodeName].Labels[workload.PoolLabel]
 			results[i] = sample
 			return nil
 		})
@@ -255,7 +227,7 @@ func (c *Collector) withTimeout(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(ctx, c.cfg.SampleTimeout)
 }
 
-func (c *Collector) sample(ctx context.Context, pod *corev1.Pod) (Sample, error) {
+func (c *Collector) sample(ctx context.Context, pod *corev1.Pod, node *corev1.Node) (Sample, error) {
 	sample := Sample{
 		Time:   c.now(),
 		Node:   pod.Spec.NodeName,
@@ -292,7 +264,10 @@ func (c *Collector) sample(ctx context.Context, pod *corev1.Pod) (Sample, error)
 		}
 	}
 
-	raw, err = c.fetcher.CadvisorMetrics(ctx, pod.Spec.NodeName)
+	if node == nil {
+		return sample, fmt.Errorf("node %s isn't in the node list", pod.Spec.NodeName)
+	}
+	raw, err = c.fetcher.CadvisorMetrics(ctx, node)
 	if err != nil {
 		return sample, fmt.Errorf("fetching cadvisor metrics: %w", err)
 	}
