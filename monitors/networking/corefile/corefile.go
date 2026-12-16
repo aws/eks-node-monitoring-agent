@@ -103,6 +103,7 @@ type Detector struct {
 	manager monitor.Manager
 	log     logr.Logger
 	client  *http.Client
+	timeout time.Duration
 	url     string
 	now     func() time.Time
 
@@ -134,10 +135,8 @@ func New(manager monitor.Manager, log logr.Logger) *Detector {
 		log:     log,
 		// Bypass HTTP_PROXY/HTTPS_PROXY so a proxied environment does not
 		// misroute the loopback scrape.
-		client: &http.Client{
-			Timeout:   probeTimeout,
-			Transport: &http.Transport{Proxy: nil},
-		},
+		client:   &http.Client{Transport: &http.Transport{Proxy: nil}},
+		timeout:  probeTimeout,
 		url:      ReadyzURL,
 		now:      time.Now,
 		notified: renotify.New[notifyKey](reNotifyInterval),
@@ -160,15 +159,12 @@ var reasonMap = map[string]reasons.ReasonMeta{
 // reported no outcome for silentThreshold. A shorter silence (systemd
 // restart, startup) is skipped so it does not flap the condition.
 func (d *Detector) HandleState() error {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-
-	status, code, silent, err := d.scrape(ctx)
+	status, code, silent, err := d.scrape()
 	if err != nil {
 		return err
 	}
 	if silent != "" {
-		return d.handleSilent(ctx, silent)
+		return d.handleSilent(silent)
 	}
 	d.silentSince = time.Time{}
 	if d.reportedSilent {
@@ -203,7 +199,11 @@ func (d *Detector) HandleState() error {
 		msg = status.Reason
 	}
 	msg += status.shaSuffix()
-	if err := d.manager.Notify(ctx, meta.Builder().Message(msg).Build()); err != nil {
+	return d.notify(meta, msg, key, now)
+}
+
+func (d *Detector) notify(meta reasons.ReasonMeta, msg string, key notifyKey, now time.Time) error {
+	if err := d.manager.Notify(context.TODO(), meta.Builder().Message(msg).Build()); err != nil {
 		return err
 	}
 	d.notified.Notified(key, now)
@@ -213,7 +213,9 @@ func (d *Detector) HandleState() error {
 // scrape reads /readyz. silent is non-empty, and says why, when the agent
 // gave no outcome: it did not answer, sent an unreadable body, or is still
 // initializing.
-func (d *Detector) scrape(ctx context.Context) (status readyzResponse, code int, silent string, err error) {
+func (d *Detector) scrape() (status readyzResponse, code int, silent string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.url, nil)
 	if err != nil {
 		return status, 0, "", fmt.Errorf("build readyz request: %w", err)
@@ -243,7 +245,7 @@ func (d *Detector) scrape(ctx context.Context) (status readyzResponse, code int,
 // handleSilent tracks how long the agent has gone without an outcome and raises
 // CoreDNSCorefileAgentUnavailable once that reaches silentThreshold, then again
 // every reNotifyInterval while it stays silent.
-func (d *Detector) handleSilent(ctx context.Context, cause string) error {
+func (d *Detector) handleSilent(cause string) error {
 	now := d.now()
 	if d.silentSince.IsZero() {
 		d.silentSince = now
@@ -260,10 +262,9 @@ func (d *Detector) handleSilent(ctx context.Context, cause string) error {
 	}
 	msg := fmt.Sprintf("eks-networking-config-agent has reported no Corefile outcome for at least %d minutes, so a custom Corefile set on the NodeClass may not be applied; last check: %s",
 		int(silentFor.Minutes()), cause)
-	if err := d.manager.Notify(ctx, meta.Builder().Message(msg).Build()); err != nil {
+	if err := d.notify(meta, msg, key, now); err != nil {
 		return err
 	}
-	d.notified.Notified(key, now)
 	d.reportedSilent = true
 	return nil
 }
