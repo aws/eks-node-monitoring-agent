@@ -150,11 +150,6 @@ func networkPolicyEbpfInfo(acc *Accessor) error {
 // map with dump-maps into ebpfMapsDataFile.
 func dumpNetworkPolicyMaps(acc *Accessor, cliPath, loaded string) error {
 	maps, cpMaps := policyMapIDs(loaded)
-	// Logged so that how the listed maps were split between the two subcommands is
-	// visible in the agent logs, not only in the bundle files.
-	acc.logger.Info("network policy eBPF maps selected",
-		"listedMapIDs", strings.Count(loaded, mapIDMarker),
-		"dumpMaps", len(maps), "dumpCPMaps", len(cpMaps))
 	return errors.Join(
 		dumpMaps(acc, cliPath, "dump-maps", maps, ebpfMapsDataFile),
 		dumpMaps(acc, cliPath, "dump-cp-maps", cpMaps, ebpfCPMapsDataFile),
