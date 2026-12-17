@@ -311,6 +311,22 @@ func TestKernelPeriodic(t *testing.T) {
 		}
 	})
 
+	t.Run("LargeEnvironmentAtThreshold", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		mon := &KernelMonitor{}
+		mockManager := &mockManager{obs: newMockObserver(), res: make(chan monitor.Condition, 5)}
+		mon.Register(ctx, mockManager)
+		var envs []byte
+		for i := range 1000 {
+			envs = append(envs, []byte(fmt.Sprintf("%d\x00", i))...)
+		}
+		if err := mon.checkEnvironment(envs, 0); err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, 0, len(mockManager.res))
+	})
+
 	t.Run("LargeEnvironmentNull", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

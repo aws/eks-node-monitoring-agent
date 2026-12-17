@@ -1,7 +1,6 @@
 package collect
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -87,21 +86,23 @@ func writeProcFile(t *testing.T, root, dir string, data []byte) {
 	require.NoError(t, os.WriteFile(filepath.Join(path, "environ"), data, 0o644))
 }
 
+// Counting itself is covered by util.TestEnvironCount; these cases cover the
+// /proc glob, the threshold and the output format.
 func TestLargeEnvironments(t *testing.T) {
-	root := t.TempDir()
-	writeProcFile(t, root, "100", environ(1001)) // over the threshold: reported
-	writeProcFile(t, root, "200", environ(5))    // normal: not reported
-	writeProcFile(t, root, "300", environ(1000)) // exactly the threshold: not reported (script uses >1000)
-
-	assert.Equal(t, "PID\tCount\n100\t1001\n", collectLargeEnvironments(t, root))
-}
-
-func TestLargeEnvironmentsEdgeCases(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		procs map[string][]byte // dir under /proc -> environ contents
 		want  string
 	}{
+		{
+			name: "only PIDs over the threshold are reported (script uses >1000)",
+			procs: map[string][]byte{
+				"100": environ(1001),
+				"200": environ(5),
+				"300": environ(1000),
+			},
+			want: "PID\tCount\n100\t1001\n",
+		},
 		{
 			name:  "nothing over the threshold writes only the header",
 			procs: map[string][]byte{"100": environ(5), "200": environ(1000)},
@@ -113,11 +114,6 @@ func TestLargeEnvironmentsEdgeCases(t *testing.T) {
 			want:  "PID\tCount\n",
 		},
 		{
-			name:  "empty environ (kernel thread) is not reported",
-			procs: map[string][]byte{"2": {}},
-			want:  "PID\tCount\n",
-		},
-		{
 			name: "multiple reported PIDs are in glob (lexical) order",
 			procs: map[string][]byte{
 				"200":  environ(1002),
@@ -125,22 +121,6 @@ func TestLargeEnvironmentsEdgeCases(t *testing.T) {
 				"30":   environ(5),
 			},
 			want: "PID\tCount\n1000\t1001\n200\t1002\n",
-		},
-		{
-			name: "last variable without a trailing NUL still counts",
-			// 1000 terminated entries plus one unterminated entry is 1001
-			procs: map[string][]byte{"100": append(environ(1000), []byte("LAST=value")...)},
-			want:  "PID\tCount\n100\t1001\n",
-		},
-		{
-			name: "empty entries between NULs are not counted",
-			procs: map[string][]byte{
-				// 1001 real variables, each followed by an extra empty entry
-				"100": bytes.ReplaceAll(environ(1001), []byte{0}, []byte{0, 0}),
-				// 600 real variables padded with 600 empty entries: 1200 pieces, 600 real
-				"200": bytes.ReplaceAll(environ(600), []byte{0}, []byte{0, 0}),
-			},
-			want: "PID\tCount\n100\t1001\n",
 		},
 		{
 			name: "non-PID entries under /proc are ignored",

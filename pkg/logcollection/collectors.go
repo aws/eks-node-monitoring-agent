@@ -32,17 +32,7 @@ var collectorMap = map[v1alpha1.LogCategory][]collect.Collector{
 	v1alpha1.LogCategoryBase: {
 		&collect.CommonLogs{
 			PodLogPatterns: []string{},
-			VarLogFiles: []string{
-				"syslog",
-				"messages",
-				"aws-routed-eni",
-				"cron",
-				"cloud-init.log",
-				"cloud-init-output.log",
-				"kube-proxy.log",
-				"user-data.log",
-				"unattended-upgrades",
-			},
+			VarLogFiles:    collect.DefaultVarLogFiles,
 		},
 		&collect.Instance{},
 		&collect.Region{},
