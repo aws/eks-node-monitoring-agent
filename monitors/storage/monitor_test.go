@@ -254,8 +254,10 @@ func TestSelectPartitions(t *testing.T) {
 		name     string
 		mounts   string
 		hostRoot string
-		exists   func(string) bool
-		want     []partition
+		// runtimeRoot defaults to containerd's.
+		runtimeRoot string
+		exists      func(string) bool
+		want        []partition
 	}{
 		{
 			name:     "DaemonSet on AL2023, kubelet on a RAID0 of instance store disks",
@@ -331,6 +333,18 @@ func TestSelectPartitions(t *testing.T) {
 			},
 		},
 		{
+			name: "CRI-O storage on the /var partition",
+			mounts: "25 1 259:1 / / rw,relatime - xfs /dev/nvme0n1p1 rw\n" +
+				"26 25 259:2 / /var rw,relatime - xfs /dev/nvme1n1 rw\n" +
+				"27 26 259:3 / /var/lib/kubelet rw,relatime - xfs /dev/nvme2n1 rw\n",
+			hostRoot:    "/",
+			runtimeRoot: crioRootDir,
+			exists:      func(path string) bool { return !strings.HasSuffix(path, containerdRootDir) },
+			want: []partition{
+				{device: deviceNumber{259, 1}, source: "/dev/nvme0n1p1", mountpoint: "/", paths: []string{"/"}},
+			},
+		},
+		{
 			name:     "missing paths",
 			mounts:   "25 1 259:1 / / rw,relatime - xfs /dev/nvme0n1p1 rw\n",
 			hostRoot: "/",
@@ -349,7 +363,11 @@ func TestSelectPartitions(t *testing.T) {
 			if exists == nil {
 				exists = allExist
 			}
-			assert.Equal(t, tt.want, selectPartitions(mounts, tt.hostRoot, exists))
+			runtimeRoot := tt.runtimeRoot
+			if runtimeRoot == "" {
+				runtimeRoot = containerdRootDir
+			}
+			assert.Equal(t, tt.want, selectPartitions(mounts, tt.hostRoot, runtimeRoot, exists))
 		})
 	}
 }
