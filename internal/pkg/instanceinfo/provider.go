@@ -34,6 +34,10 @@ type InstanceInfo struct {
 	// Until Fabric Manager trains the fabric, each GPU's fabric state reads
 	// NotStarted or InProgress.
 	HostFabricManager bool `json:"hostFabricManager"`
+	// GPUDirectRDMA is true when the instance's EFA supports GPUDirect RDMA,
+	// which EC2 calls Accelerator Data Transfer, so EFA can read and write GPU
+	// memory directly.
+	GPUDirectRDMA bool `json:"gpuDirectRDMA"`
 }
 
 // InstanceTypeInfoProvider returns hardware information about the current EC2 instance type.

@@ -71,6 +71,9 @@ type nvidiaMonitor struct {
 	// none is configured. Both are set before Register.
 	newNVMLChecks       func(nvmlConfig) nvmlChecks
 	powerThresholdWatts uint32
+
+	// gpuDirectState reads the GPUDirect RDMA path state; nil reads the node.
+	gpuDirectState func(context.Context) (gpuDirectState, error)
 }
 
 func (m *nvidiaMonitor) Name() string {
@@ -92,6 +95,7 @@ func (m *nvidiaMonitor) Register(ctx context.Context, mgr monitor.Manager) error
 	} else {
 		m.registerDCGM(ctx, mgr)
 	}
+	m.registerGPUDirect(ctx, mgr)
 	return m.registerNCCL(ctx, mgr)
 }
 

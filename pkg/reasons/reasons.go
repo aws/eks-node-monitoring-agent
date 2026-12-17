@@ -38,6 +38,10 @@ var (
 		template:        "FabricManagerNotStarted",
 		defaultSeverity: "Fatal",
 	}
+	GPUDirectRDMAUnavailable = ReasonMeta{
+		template:        "GPUDirectRDMAUnavailable",
+		defaultSeverity: "Warning",
+	}
 	NeuronDMAError = ReasonMeta{
 		template:        "NeuronDMAError",
 		defaultSeverity: "Fatal",
@@ -404,6 +408,7 @@ var byName = map[string]ReasonMeta{
 	"FabricManagerNotRunning":              FabricManagerNotRunning,
 	"FabricManagerNotRunningWarning":       FabricManagerNotRunningWarning,
 	"FabricManagerNotStarted":              FabricManagerNotStarted,
+	"GPUDirectRDMAUnavailable":             GPUDirectRDMAUnavailable,
 	"NeuronDMAError":                       NeuronDMAError,
 	"NeuronHBMUncorrectableError":          NeuronHBMUncorrectableError,
 	"NeuronNCUncorrectableError":           NeuronNCUncorrectableError,

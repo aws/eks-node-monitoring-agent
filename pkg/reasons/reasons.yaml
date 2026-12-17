@@ -367,6 +367,16 @@ NetworkingReady:
       this is surfaced as a Warning rather than triggering node repair.
       Auto Mode only.
 AcceleratedHardwareReady:
+  GPUDirectRDMAUnavailable:
+    Template: 'GPUDirectRDMAUnavailable'
+    DefaultSeverity: 'Warning'
+    Description: >-
+      EFA is attached to a GPU node whose instance type supports GPUDirect
+      RDMA, but GPUDirect RDMA is unavailable for three consecutive checks:
+      neither efa_nv_peermem nor nvidia_peermem is
+      loaded, and the NVIDIA driver is not the open kernel module that
+      provides dma-buf. NCCL traffic over EFA is then staged through host
+      memory, or falls back to sockets, without an error.
   DCGMDiagnosticFailure:
     Template: 'DCGMDiagnosticFailure'
     DefaultSeverity: 'Fatal'

@@ -36,6 +36,7 @@ type instanceInfo struct {
 	InstanceType      string `json:"instanceType"`
 	NvidiaGPUCount    uint   `json:"nvidiaGpuCount,omitempty"`
 	HostFabricManager bool   `json:"hostFabricManager,omitempty"`
+	GPUDirectRDMA     bool   `json:"gpuDirectRDMA,omitempty"`
 }
 
 // hostFabricManagerTypes are the instance types whose NVSwitches NVIDIA
@@ -51,6 +52,32 @@ var hostFabricManagerTypes = map[string]bool{
 	"p5en.48xlarge":    true,
 	"p6-b200.48xlarge": true,
 	"p6-b300.48xlarge": true,
+}
+
+// gpuDirectRDMATypes are the NVIDIA GPU instance types whose EFA supports
+// Accelerator Data Transfer, which EC2 calls GPUDirect RDMA on NVIDIA GPU
+// instances. EC2 doesn't report this, so this list is kept by hand from the
+// "Accelerator Data Transfer (ADT)" column of the EFA supported instance types
+// table; add new instance types here. Other EFA instance types, such as g4dn,
+// g5, g6, p4d or p5.4xlarge, can't use GPUDirect RDMA.
+// https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html#efa-instance-types
+var gpuDirectRDMATypes = map[string]bool{
+	"p5.48xlarge":            true,
+	"p5e.48xlarge":           true,
+	"p5en.48xlarge":          true,
+	"p6-b200.48xlarge":       true,
+	"p6-b300.48xlarge":       true,
+	"p6e-gb200.36xlarge":     true,
+	"p7-rubin.48xlarge":      true,
+	"p7-verarubin.88xlarge":  true,
+	"p7n-verarubin.88xlarge": true,
+	"g7.8xlarge":             true,
+	"g7.12xlarge":            true,
+	"g7.24xlarge":            true,
+	"g7.48xlarge":            true,
+	"g7e.12xlarge":           true,
+	"g7e.24xlarge":           true,
+	"g7e.48xlarge":           true,
 }
 
 const outputPath = "internal/pkg/instanceinfo/instance-info.jsonl"
@@ -129,6 +156,7 @@ func collectInstanceInfo(it ec2types.InstanceTypeInfo) instanceInfo {
 	info := instanceInfo{
 		InstanceType:      string(it.InstanceType),
 		HostFabricManager: hostFabricManagerTypes[string(it.InstanceType)],
+		GPUDirectRDMA:     gpuDirectRDMATypes[string(it.InstanceType)],
 	}
 
 	if it.GpuInfo != nil {
