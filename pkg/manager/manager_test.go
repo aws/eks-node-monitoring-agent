@@ -280,3 +280,49 @@ func TestManager_CreateObserver(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, mMgr.Start(ctx))
 }
+
+// eksInsightPublished reports whether the real registry has the eks_insight
+// series of the given type and reason.
+func eksInsightPublished(t *testing.T, insight monitor.Insight) bool {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "eks_insight" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["type"] == insight.Type && labels["reason"] == insight.Reason {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestManager_SetInsight covers the path a monitor actually takes: the
+// Manager it is handed, through to the series the metrics endpoint serves.
+func TestManager_SetInsight(t *testing.T) {
+	testInsight := monitor.Insight{Type: "TestInsight", Reason: "TestReason"}
+	mockManager, _ := NewManagerWithExporterFuncs()
+	var fromMonitor monitor.Manager
+	mon := &mockMonitor{registerFunc: func(ctx context.Context, mgr monitor.Manager) error {
+		fromMonitor = mgr
+		return nil
+	}}
+	if err := mockManager.Register(context.Background(), mon, "TestCondition"); err != nil {
+		t.Fatal(err)
+	}
+
+	fromMonitor.SetInsight(testInsight, true)
+	assert.True(t, eksInsightPublished(t, testInsight), "a monitor's insight reaches the registry the endpoint serves")
+
+	fromMonitor.SetInsight(testInsight, false)
+	assert.False(t, eksInsightPublished(t, testInsight), "and clearing it removes the series")
+}

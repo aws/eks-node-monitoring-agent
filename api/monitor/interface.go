@@ -27,6 +27,19 @@ type Manager interface {
 	// Notify is used to emit conditions directly to the manager. It will block
 	// until either the message is sent or the context deadline is exceeded.
 	Notify(context.Context, Condition) error
+	// SetInsight marks an insight about the node active or cleared.
+	SetInsight(insight Insight, active bool)
+}
+
+// Insight is one kind of bad state a monitor reports, published for as long
+// as it sees it.
+type Insight struct {
+	// Type is the PascalCase category of the insight, e.g.
+	// "NetworkAllowanceExceeded".
+	Type string
+	// Reason is a short, PascalCase description of what is wrong within the
+	// type, e.g. "LinkLocal".
+	Reason string
 }
 
 // Condition is a state provided by a monitor which holds information regarding
