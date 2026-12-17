@@ -88,6 +88,10 @@ func generateRuntimeContext() (*RuntimeContext, error) {
 		osIdentifier := strings.TrimFunc(string(match[1]), func(r rune) bool { return r == '"' })
 		tags = append(tags, osIdentifier)
 	}
+	// nodes such as RHEL run CRI-O in place of containerd.
+	if _, err := os.Stat(ToHostPath("/run/crio/crio.sock")); err == nil {
+		tags = append(tags, CRIO)
+	}
 	return &RuntimeContext{
 		osDistro:            osDistro,
 		acceleratedHardware: acceleratedHardware,
@@ -107,6 +111,7 @@ func hasDeviceType(deviceName string) bool {
 // Runtime context tags
 const (
 	Bottlerocket = "bottlerocket"
+	CRIO         = "crio"
 	EKSAuto      = "eks-auto"
 	Hybrid       = "hybrid"
 	UbuntuDistro = "ubuntu"

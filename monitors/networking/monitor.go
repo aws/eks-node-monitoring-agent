@@ -459,7 +459,11 @@ func (m *NetworkingMonitor) checkIPAMD(ipamdRunning bool) error {
 		return err
 	}
 	if m.ctrdRuntimeService == nil {
-		m.ctrdRuntimeService, err = criclient.NewRemoteRuntimeService(context.Background(), config.CRIEndpoint, 5*time.Second, nil, false)
+		endpoint := config.CRIEndpoint
+		if slices.Contains(m.runtimeContext.Tags(), config.CRIO) {
+			endpoint = config.CRIOEndpoint
+		}
+		m.ctrdRuntimeService, err = criclient.NewRemoteRuntimeService(context.Background(), endpoint, 5*time.Second, nil, false)
 		if err != nil {
 			return err
 		}
