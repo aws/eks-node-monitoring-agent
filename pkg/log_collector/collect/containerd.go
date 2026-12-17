@@ -10,6 +10,9 @@ type Containerd struct{}
 var _ Collector = (*CommonLogs)(nil)
 
 func (c *Containerd) Collect(acc *Accessor) error {
+	if acc.cfg.hasAnyTag(TagCRIO) {
+		return nil
+	}
 	return errors.Join(
 		ctrdlogs(acc),
 		acc.CommandOutput([]string{"containerd", "config", "dump"}, "containerd/containerd-config.txt", CommandOptionsNone),

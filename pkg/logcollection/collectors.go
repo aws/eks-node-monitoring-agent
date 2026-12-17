@@ -81,6 +81,7 @@ var collectorMap = map[v1alpha1.LogCategory][]collect.Collector{
 	},
 	v1alpha1.LogCategoryRuntime: {
 		&collect.Containerd{},
+		&collect.CRIO{},
 		&collect.Kubernetes{},
 		&collect.Nodeadm{},
 		&collect.Sandbox{},

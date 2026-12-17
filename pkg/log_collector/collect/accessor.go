@@ -54,6 +54,7 @@ const DefaultCommandTimeout = 60 * time.Second
 const (
 	TagNvidia       = "nvidia"
 	TagBottlerocket = "bottlerocket"
+	TagCRIO         = "crio"
 	TagEKSAuto      = "eks-auto"
 	TagHybrid       = "eks-hybrid"
 )
