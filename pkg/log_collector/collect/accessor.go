@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -169,41 +170,93 @@ func (a *Accessor) newCommand(env []string, args []string) osext.CommandFunc {
 	}
 }
 
+// CommandOutput runs a command and writes its output to destination.
+//
+// The file is handed to the command instead of reading the output into memory
+// first: a command like journalctl -u containerd can print a very long log,
+// and holding it could push the agent past its memory limit.
 func (a *Accessor) CommandOutput(args []string, destination string, opts CommandOptions) error {
-	var (
-		output []byte
-		err    error
-	)
-	if opts.is(CommandOptionsNoStderr) {
-		output, err = a.Output(args...)
-	} else {
-		output, err = a.CombinedOutput(args...)
+	if len(args) == 0 {
+		return fmt.Errorf("no command given")
 	}
+	destFile, err := a.constructDestFile(destination)
 	if err != nil {
-		if opts.is(CommandOptionsIgnoreFailure) {
-			a.logger.Info("ignoring command failure", "args", args, "output", string(output), "error", err)
-			return nil
-		}
-		// the command's own output is detail rather than part of the error chain,
-		// while err itself is wrapped, so that a caller can still tell a timeout
-		// apart from a command that ran and failed.
-		var details []string
-		if len(output) > 0 {
-			details = append(details, strings.TrimSpace(string(output)))
-		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			details = append(details, strings.TrimSpace(string(exitErr.Stderr)))
-		}
-		wrapped := fmt.Errorf("executing command %q: %w", strings.Join(args, " "), err)
-		if len(details) > 0 {
-			wrapped = fmt.Errorf("%w: %s", wrapped, strings.Join(details, ": "))
-		}
-		return wrapped
+		return fmt.Errorf("constructing destination file, %w", err)
 	}
-	if opts.is(CommandOptionsAppend) {
-		return a.appendOutput(destination, output)
+	appending := opts.is(CommandOptionsAppend)
+	flags := os.O_CREATE | os.O_TRUNC | os.O_WRONLY
+	var sizeBefore int64
+	if appending {
+		flags = os.O_CREATE | os.O_APPEND | os.O_WRONLY
 	}
-	return a.WriteOutput(destination, output)
+	f, err := os.OpenFile(destFile, flags, 0o644)
+	if err != nil {
+		return fmt.Errorf("creating %q, %w", destFile, err)
+	}
+	if appending {
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return fmt.Errorf("reading the size of %q, %w", destFile, err)
+		}
+		sizeBefore = info.Size()
+	}
+	combined := !opts.is(CommandOptionsNoStderr)
+	tail, err := osext.Stream(a.ctx, a.cfg.CommandTimeout, a.newCommand(nil, args), f, combined)
+	if err == nil {
+		return f.Close()
+	}
+	if combined {
+		tail = readTail(destFile, sizeBefore)
+	}
+	// An abandoned command may still be starting up with this file, so closing
+	// it here would race with that. The finalizer closes it once it is unused.
+	if !errors.Is(err, osext.ErrTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		f.Close()
+	}
+	// A failed command leaves no output, so a partial file is not mistaken for
+	// a complete one.
+	if appending {
+		if err := os.Truncate(destFile, sizeBefore); err != nil {
+			a.logger.Error(err, "failed to remove the output of a failed command", "file", destFile)
+		}
+	} else if err := os.Remove(destFile); err != nil {
+		a.logger.Error(err, "failed to remove the output of a failed command", "file", destFile)
+	}
+	if opts.is(CommandOptionsIgnoreFailure) {
+		a.logger.Info("ignoring command failure", "args", args, "output", string(tail), "error", err)
+		return nil
+	}
+	// the command's own output is detail rather than part of the error chain,
+	// while err itself is wrapped, so that a caller can still tell a timeout
+	// apart from a command that ran and failed.
+	wrapped := fmt.Errorf("executing command %q: %w", strings.Join(args, " "), err)
+	if details := strings.TrimSpace(string(tail)); details != "" {
+		wrapped = fmt.Errorf("%w: %s", wrapped, details)
+	}
+	return wrapped
+}
+
+// readTail returns the last osext.StderrTailSize bytes of what the command
+// wrote to path after offset from, or nil if they cannot be read. The offset
+// keeps earlier content of an appended file out of the error message.
+func readTail(path string, from int64) []byte {
+	r, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	info, err := r.Stat()
+	if err != nil {
+		return nil
+	}
+	start := max(info.Size()-osext.StderrTailSize, from)
+	if start >= info.Size() {
+		return nil
+	}
+	buf := make([]byte, info.Size()-start)
+	n, _ := r.ReadAt(buf, start)
+	return buf[:n]
 }
 
 // CopyFile copies a host file into the capture directory, bounded by the

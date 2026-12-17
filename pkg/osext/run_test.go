@@ -1,8 +1,10 @@
 package osext_test
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,5 +106,59 @@ func TestCommandFuncHelpers(t *testing.T) {
 			return exec.CommandContext(ctx, "sleep", "30")
 		})
 		require.ErrorIs(t, err, osext.ErrTimeout)
+	})
+}
+
+func shell(script string) osext.CommandFunc {
+	return func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", script)
+	}
+}
+
+func TestStream(t *testing.T) {
+	t.Run("WritesStdoutAndReturnsStderrTail", func(t *testing.T) {
+		var out bytes.Buffer
+		tail, err := osext.Stream(context.Background(), time.Minute, shell("echo out; echo err >&2"), &out, false)
+		require.NoError(t, err)
+		assert.Equal(t, "out\n", out.String())
+		assert.Equal(t, "err\n", string(tail))
+	})
+	t.Run("KeepsOnlyTheLastOfStderr", func(t *testing.T) {
+		var out bytes.Buffer
+		tail, err := osext.Stream(context.Background(), time.Minute,
+			shell("head -c 10000 /dev/zero | tr '\\0' a >&2; printf END >&2"), &out, false)
+		require.NoError(t, err)
+		require.Len(t, tail, osext.StderrTailSize)
+		assert.True(t, strings.HasSuffix(string(tail), "aaaEND"))
+	})
+	t.Run("CombinedSendsBothToWriter", func(t *testing.T) {
+		var out bytes.Buffer
+		tail, err := osext.Stream(context.Background(), time.Minute, shell("echo out; echo err >&2"), &out, true)
+		require.NoError(t, err)
+		assert.Nil(t, tail)
+		assert.Contains(t, out.String(), "out\n")
+		assert.Contains(t, out.String(), "err\n")
+	})
+	t.Run("ReturnsCommandError", func(t *testing.T) {
+		var out bytes.Buffer
+		tail, err := osext.Stream(context.Background(), time.Minute, shell("echo boom >&2; exit 3"), &out, false)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, osext.ErrTimeout)
+		assert.Equal(t, "boom\n", string(tail))
+	})
+	t.Run("Timeout", func(t *testing.T) {
+		var out bytes.Buffer
+		start := time.Now()
+		_, err := osext.Stream(context.Background(), 100*time.Millisecond, shell("sleep 30"), &out, false)
+		require.ErrorIs(t, err, osext.ErrTimeout)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
+	t.Run("ParentCancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var out bytes.Buffer
+		_, err := osext.Stream(ctx, time.Minute, shell("sleep 30"), &out, false)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, osext.ErrTimeout)
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"time"
@@ -92,6 +93,73 @@ func run(ctx context.Context, timeout time.Duration, newCmd CommandFunc, combine
 			return nil, exited, fmt.Errorf("running %q: %w", commandName(cmd), err)
 		}
 		return nil, exited, fmt.Errorf("running %q: %w after %s", commandName(cmd), ErrTimeout, timeout)
+	}
+}
+
+// StderrTailSize is how much of a command's standard error Stream keeps.
+const StderrTailSize = 4096
+
+// tailBuffer keeps only the last StderrTailSize bytes written to it, so a
+// command that prints a lot of errors cannot grow the agent's memory.
+type tailBuffer struct{ buf []byte }
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= StderrTailSize {
+		t.buf = append(t.buf[:0], p[len(p)-StderrTailSize:]...)
+		return n, nil
+	}
+	if over := len(t.buf) + len(p) - StderrTailSize; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// Stream is Output, or CombinedOutput when combined is set, except that the
+// command's standard output goes to stdout as it is produced instead of being
+// held in memory. In the combined case stderr goes to the same writer, so an
+// *os.File reaches the child directly. Otherwise only the last StderrTailSize
+// bytes of stderr are kept and returned. The tail is nil when the call returns
+// because of a timeout or cancellation, since the abandoned command may still
+// be writing to it.
+//
+// It is bounded like run, and abandons the command the same way.
+func Stream(ctx context.Context, timeout time.Duration, newCmd CommandFunc, stdout io.Writer, combined bool) (stderrTail []byte, err error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := newCmd(runCtx)
+	cmd.WaitDelay = waitDelay
+	cmd.Stdout = stdout
+	var tail *tailBuffer
+	if combined {
+		cmd.Stderr = stdout
+	} else {
+		tail = &tailBuffer{}
+		cmd.Stderr = tail
+	}
+	type result struct {
+		tail []byte
+		err  error
+	}
+	// Buffered so the goroutine can always publish its result and exit.
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		r.err = cmd.Run()
+		if tail != nil {
+			r.tail = tail.buf
+		}
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r.tail, r.err
+	case <-runCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("running %q: %w", commandName(cmd), err)
+		}
+		return nil, fmt.Errorf("running %q: %w after %s", commandName(cmd), ErrTimeout, timeout)
 	}
 }
 
