@@ -10,12 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// writeStub creates an executable shell script named name in bin.
-func writeStub(t *testing.T, bin, name, body string) {
-	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755))
-}
-
 // The tests that run commands use Root "/": a non-root Root makes osext chroot
 // the command, which an unprivileged test cannot do. PATH holds only the stubs,
 // so the stubs use shell builtins only.
@@ -28,33 +22,28 @@ func TestSociUnitActiveOrFailed(t *testing.T) {
 	}{
 		{
 			name: "active",
-			stub: `case "$1" in
-  is-active) exit 0 ;;
-esac
-exit 1`,
+			stub: `echo active`,
 			want: true,
 		},
 		{
-			// a failed unit is not active, so is-active exits 3, but is-failed
-			// exits 0
+			// like systemctl, the stub prints the state and exits 3 for a
+			// unit that is not active
 			name: "failed",
-			stub: `case "$1" in
-  is-active) exit 3 ;;
-  is-failed) exit 0 ;;
-esac
-exit 1`,
+			stub: `echo failed
+exit 3`,
 			want: true,
 		},
 		{
-			// an absent or never-started unit: both exit non-zero
-			name: "neither",
-			stub: `exit 3`,
+			// an inactive or never-started unit
+			name: "inactive",
+			stub: `echo inactive
+exit 3`,
 			want: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := t.TempDir()
-			writeStub(t, bin, "systemctl", tc.stub)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\n"+tc.stub+"\n"), 0o755))
 			t.Setenv("PATH", bin)
 
 			acc, err := NewAccessor(context.Background(), Config{Root: "/", Destination: t.TempDir()})
@@ -72,18 +61,17 @@ func TestSociSnapshotterSkips(t *testing.T) {
 		// wantSystemctl is whether systemctl must have been run
 		wantSystemctl bool
 	}{
-		{name: "unit neither active nor failed", wantSystemctl: true},
+		{name: "not bottlerocket", wantSystemctl: true},
 		{name: "bottlerocket", tags: []string{TagBottlerocket}, wantSystemctl: false},
 		{name: "bottlerocket eks auto", tags: []string{TagBottlerocket, TagEKSAuto}, wantSystemctl: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// the stub records that it ran, then reports the unit as neither
-			// active nor failed, so that sociSnapshotter returns before
-			// sociConfig reads /etc of the machine running the test.
+			// the stub records that it ran, then reports the unit as inactive,
+			// so that sociSnapshotter returns before sociConfig reads /etc of
+			// the machine running the test.
 			bin := t.TempDir()
 			marker := filepath.Join(t.TempDir(), "systemctl-ran")
-			writeStub(t, bin, "systemctl", `: > '`+marker+`'
-exit 3`)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\n: > '"+marker+"'\necho inactive\nexit 3\n"), 0o755))
 			t.Setenv("PATH", bin)
 
 			dst := t.TempDir()
@@ -129,8 +117,8 @@ exit 4`,
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := t.TempDir()
-			writeStub(t, bin, "systemctl", tc.statusStub)
-			writeStub(t, bin, "journalctl", `echo "soci journal"`)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\n"+tc.statusStub+"\n"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "journalctl"), []byte("#!/bin/sh\necho \"soci journal\"\n"), 0o755))
 			t.Setenv("PATH", bin)
 
 			dst := t.TempDir()

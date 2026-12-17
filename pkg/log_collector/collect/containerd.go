@@ -3,9 +3,11 @@ package collect
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"github.com/aws/eks-node-monitoring-agent/pkg/pathlib"
 )
 
 type Containerd struct{}
@@ -30,17 +32,16 @@ func (c *Containerd) Collect(acc *Accessor) error {
 // sociSnapshotter collects the SOCI snapshotter's unit status, journal and
 // configuration when the soci-snapshotter unit is active or has failed.
 func sociSnapshotter(acc *Accessor) error {
-	// systemctl is not called on Bottlerocket outside EKS Auto Mode, as in
-	// systemd() and kubelet(), which skip it there because of 'Access Denied'
-	// errors. The unit state is then unknown, so nothing is collected.
-	if acc.cfg.hasAnyTag(TagBottlerocket) && !acc.cfg.hasAnyTag(TagEKSAuto) {
-		return nil
-	}
-	if !sociUnitActiveOrFailed(acc) {
+	// systemctl is only called where systemd() and kubelet() call it: not on
+	// Bottlerocket outside EKS Auto Mode, because of 'Access Denied' errors.
+	// The unit state is unknown there, so nothing is collected.
+	if !acc.cfg.hasAnyTag(TagBottlerocket) || acc.cfg.hasAnyTag(TagEKSAuto) {
+		if sociUnitActiveOrFailed(acc) {
+			return errors.Join(sociUnit(acc), sociConfig(acc))
+		}
 		acc.logger.Info("soci-snapshotter unit neither active nor failed, skipping SOCI log collection")
-		return nil
 	}
-	return errors.Join(sociUnit(acc), sociConfig(acc))
+	return nil
 }
 
 // sociUnit collects the soci-snapshotter unit's status and journal.
@@ -65,20 +66,19 @@ func sociUnit(acc *Accessor) error {
 
 // sociConfig copies the SOCI snapshotter configuration, if it exists.
 func sociConfig(acc *Accessor) error {
-	configPath := filepath.Join(acc.cfg.Root, "/etc/soci-snapshotter-grpc/config.toml")
-	if _, err := os.Stat(configPath); err != nil {
-		return nil
+	if configPath := pathlib.ResolvePathOption(acc.cfg.Root, filepath.Join(acc.cfg.Root, "/etc/soci-snapshotter-grpc/config.toml")); len(configPath) > 0 {
+		return acc.CopyFile(configPath, "containerd/soci-snapshotter/config.toml")
 	}
-	return acc.CopyFile(configPath, "containerd/soci-snapshotter/config.toml")
+	return nil
 }
 
+// sociUnitActiveOrFailed reports whether the soci-snapshotter unit is active
+// or has failed. 'systemctl is-active' prints the unit state whatever its exit
+// code, so its exit status is not checked.
 func sociUnitActiveOrFailed(acc *Accessor) bool {
-	for _, check := range []string{"is-active", "is-failed"} {
-		if _, err := acc.CombinedOutput("systemctl", check, "--quiet", "soci-snapshotter"); err == nil {
-			return true
-		}
-	}
-	return false
+	output, _ := acc.Output("systemctl", "is-active", "soci-snapshotter")
+	state := strings.TrimSpace(string(output))
+	return state == "active" || state == "failed"
 }
 
 func ctrdlogs(acc *Accessor) error {
