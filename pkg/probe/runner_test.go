@@ -102,10 +102,10 @@ func testSpec(withReadiness bool) probe.Spec {
 // manager with everything the runner sent. Readiness runs only in rounds where
 // liveness is healthy, so its script covers just those rounds. A check that
 // runs more or fewer times than its script fails the test.
-func runScript(t *testing.T, spec probe.Spec, liveness, readiness string) *fakeManager {
+func runScript(t *testing.T, spec probe.Spec, liveness, readiness string, opts ...Option) *fakeManager {
 	t.Helper()
 	mgr := &fakeManager{}
-	r, err := NewRunner(spec, mgr, logr.Discard())
+	r, err := NewRunner(spec, mgr, logr.Discard(), opts...)
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
@@ -290,6 +290,31 @@ func TestRunner_Messages(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("messages:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestRunner_ResultFilter(t *testing.T) {
+	spec := testSpec(false)
+	spec.FailureThreshold = 3
+	var seen []probe.Check
+	toUnknown := WithResultFilter(func(_ context.Context, check probe.Check, r Result) Result {
+		seen = append(seen, check)
+		if r.Outcome == OutcomeUnhealthy {
+			return Result{Outcome: OutcomeUnknown, Detail: "explained"}
+		}
+		return r
+	})
+	if mgr := runScript(t, spec, "UUUUH", "", toUnknown); len(mgr.notes) != 0 {
+		t.Errorf("filtered failures were reported: %+v", mgr.notes)
+	}
+	if len(seen) != 5 || seen[0].Path != "/healthz" {
+		t.Errorf("filter saw %d checks (%+v), want all 5 liveness runs", len(seen), seen)
+	}
+
+	passThrough := WithResultFilter(func(_ context.Context, _ probe.Check, r Result) Result { return r })
+	want := []note{{round: 3, reason: livenessReason, severity: monitor.SeverityFatal}}
+	if mgr := runScript(t, spec, "UUU", "", passThrough); !slices.Equal(mgr.notes, want) {
+		t.Errorf("notes = %+v, want %+v", mgr.notes, want)
 	}
 }
 

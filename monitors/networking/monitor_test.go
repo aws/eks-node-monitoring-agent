@@ -368,34 +368,6 @@ func TestNetworkingPeriodic(t *testing.T) {
 		})
 	}
 
-	t.Run("IPAMDNotRunning", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-
-		mon := NewNetworkingMonitor()
-		mockManager := &mockManager{
-			obs: observer.BaseObserver{},
-			res: make(chan monitor.Condition, 5),
-		}
-		mon.Register(ctx, mockManager)
-		// First call resets the consistency timer and returns nil
-		if !assert.NoError(t, mon.checkIPAMD(false)) {
-			return
-		}
-		// Second call sees ipamdNotRunningTime was set recently (within the
-		// consistency duration), so it fires the notification.
-		if !assert.NoError(t, mon.checkIPAMD(false)) {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case monitorResult := <-mockManager.res:
-			assert.Equal(t, "IPAMDNotRunning", monitorResult.Reason)
-			assert.Equal(t, monitor.SeverityFatal, monitorResult.Severity)
-		}
-	})
-
 	t.Run("EthtoolCheck", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 		defer cancel()
@@ -1223,7 +1195,7 @@ func TestCheckIPAMD_CacheExpiry(t *testing.T) {
 	}
 
 	// This should not panic even if cache entry "expires" between checks
-	err := mon.checkIPAMD(true)
+	err := mon.checkIPAMD()
 	assert.NoError(t, err)
 }
 
@@ -1323,7 +1295,7 @@ func TestCheckIPAMD_DetectsInconsistentIP(t *testing.T) {
 	}
 	mon.Register(ctx, mockManager)
 
-	assert.NoError(t, mon.checkIPAMD(true))
+	assert.NoError(t, mon.checkIPAMD())
 	select {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

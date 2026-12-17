@@ -13,10 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/time/rate"
 	"k8s.io/client-go/tools/cache"
 	cri "k8s.io/cri-api/pkg/apis"
@@ -50,11 +50,6 @@ const (
 	// we only need to store the interfaces from our previous monitor period
 	interfaceCacheTTL = interfaceMonitorPeriod * 2
 
-	// max duration between two observations of IPAMDNotRunning to indicate a fatal condition. depends
-	// on the handleIPAMD interval (currently 5m), so this should ideally be kept longer than that
-	// TODO: should preferably use a concept of a minimum rate for a condition in node exporter
-	ipamdNotRunningConsistencyDuration = 15 * time.Minute
-
 	// how long to wait before re-checking IP rules/routes that looked missing. ipamd records an
 	// address as assigned to a container before the CNI plugin finishes writing the pod's ip rule
 	// and route (typically ~100-200ms later), so a single observation during pod startup is not
@@ -70,13 +65,15 @@ type criIPDetails struct {
 }
 
 type NetworkingMonitor struct {
-	manager               monitor.Manager
-	ctrdRuntimeService    cri.RuntimeService
-	criIPCache            cache.Store // containerID -> IP and metadata
-	vpcCNIPodID           string      // may be empty if on Auto or if pod was not prev. observed
-	ipamdNotRunningTime   time.Time   // the last time IPAMD was observed not running
-	interfaceCache        cache.Store
-	log                   logr.Logger
+	manager            monitor.Manager
+	ctrdRuntimeService cri.RuntimeService
+	criIPCache         cache.Store // containerID -> IP and metadata
+	interfaceCache     cache.Store
+	log                logr.Logger
+	// ipamdRunning reports whether the ipamd process is running. Injectable
+	// for tests.
+	ipamdRunning          func() (bool, error)
+	vpcCNICheckFailing    atomic.Bool
 	exec                  osext.Exec
 	runtimeContext        *config.RuntimeContext
 	allowedIPTablesChains []string
@@ -197,6 +194,7 @@ func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
 		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
 		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
+		ipamdRunning:         ipamdProcessRunning,
 	}
 	m.getIPState = m.readIPState
 
@@ -286,8 +284,6 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPTables() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleInterfaces() }, util.TimeTickWithJitterContext(ctx, interfaceMonitorPeriod)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleNetworkSysctl() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
-		// handleIPAMD interval also currently dictates IPAMD startup duration tolerance on non-auto. if changing
-		// one value, consider separating out the two
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPAMD() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleMACAddressPolicy() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(now time.Time) error { return m.handleEFADevices(ctx, now) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
@@ -295,15 +291,31 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		go handler.Start(ctx)
 	}
 
-	// Subagent health probes (Auto Mode: IPAMD liveness). Runners emit
+	// Subagent health probes (IPAMD liveness). Runners emit
 	// through this monitor's manager, so probe findings surface under the
 	// NetworkingReady condition like any handler-derived condition.
-	for _, spec := range m.probeSpecs() {
-		runner, err := probe.NewRunner(spec, mgr, m.log)
-		if err != nil {
-			return err
+	if spec, ok := m.ipamdProbeSpec(); ok {
+		auto := slices.Contains(m.runtimeContext.Tags(), config.EKSAuto)
+		var opts []probe.Option
+		if !auto {
+			opts = append(opts, probe.WithResultFilter(m.ipamdResultFilter))
 		}
-		go runner.Start(ctx)
+		runner, err := probe.NewRunner(spec, mgr, m.log, opts...)
+		switch {
+		case err != nil:
+			// An IPAMD_INTROSPECTION_ADDRESS off loopback fails validation.
+			// Skip the probe rather than fail Register, which stops the agent.
+			m.log.Error(err, "Skipping the ipamd probe", "env", config.IPAMD_INTROSPECTION_ADDRESS_ENV)
+		case auto:
+			go runner.Start(ctx)
+		default:
+			installed := m.vpcCNIInstalled()
+			go func() {
+				if installed || m.waitForVPCCNI(ctx, vpcCNIRetryPeriod) {
+					_ = runner.Start(ctx)
+				}
+			}()
+		}
 	}
 
 	// NPA (Network Policy Agent) D-Bus state monitoring (crash-loop + not-running) — Auto Mode only.
@@ -396,58 +408,12 @@ func (m *NetworkingMonitor) handleIPAMDLogs(line string) error {
 }
 
 func (m *NetworkingMonitor) handleIPAMD() error {
-	if slices.Contains(m.runtimeContext.Tags(), config.EKSAuto) {
-		// Liveness of ipamd.service is owned by the IPAMD probe registered in
-		// probeSpecs; only the checkpoint/CRI cross-check runs here.
-		return m.checkIPAMD(true)
-	} else {
-		ipamdRunning := false
-		podName, isInstalled, err := m.isVPCCNIInstalled()
-		if err != nil {
-			return fmt.Errorf("failed to check if the VPC CNI is installed: %w", err)
-		} else if !isInstalled {
-			return nil
-		} else if podName != m.vpcCNIPodID {
-			// if this is the first time seeing a given pod, do not require IPAMD
-			// to run immediately. gives at least the IPAMD monitor interval
-			// as startup toleration (currently ~5m)
-			m.vpcCNIPodID = podName
-			m.ipamdNotRunningTime = time.Time{}
-			m.log.Info("New VPC CNI pod detected", "podName", podName)
-			return nil
-		}
-
-		procs, err := process.Processes()
-		if err != nil {
-			return fmt.Errorf("failed to check for a running IPAMD process: %w", err)
-		}
-		for _, proc := range procs {
-			name, _ := proc.Name()
-			if strings.Contains(name, "aws-k8s-agent") {
-				ipamdRunning = true
-				break
-			}
-		}
-		return m.checkIPAMD(ipamdRunning)
-	}
+	// Liveness of ipamd is owned by the IPAMD probe registered in
+	// ipamdProbeSpec; only the checkpoint/CRI cross-check runs here.
+	return m.checkIPAMD()
 }
 
-func (m *NetworkingMonitor) checkIPAMD(ipamdRunning bool) error {
-	if !ipamdRunning {
-		now := time.Now()
-		if now.Sub(m.ipamdNotRunningTime) > ipamdNotRunningConsistencyDuration {
-			m.log.Info("IPAMD not found running for the first time in consistency duration", "durationSeconds", ipamdNotRunningConsistencyDuration)
-			m.ipamdNotRunningTime = now
-			return nil
-		}
-		return m.manager.Notify(context.Background(),
-			reasons.IPAMDNotRunning.
-				Builder().
-				Message("The AWS VPC CNI was detected on this node but IPAMD was not found running").
-				Build(),
-		)
-	}
-
+func (m *NetworkingMonitor) checkIPAMD() error {
 	// To ensure that pods haven't been incorrectly assigned IPs, we discover all containers and their assigned IPs
 	// as per the IPAMD checkpoint file, and cross-verify with the IPs assigned per the CRI.
 	checkpointData, err := ipamd.GetCheckpoint()
@@ -1573,9 +1539,6 @@ func (m *NetworkingMonitor) isVPCCNIInstalled() (string, bool, error) {
 	for _, path := range dirs {
 		// this is only a first filter as it may match other pods, e.g. the aws-node-termination-handler
 		if strings.Contains(path.Name(), "_aws-node-") {
-			if path.Name() == m.vpcCNIPodID {
-				return path.Name(), true, nil
-			}
 			candidatePodIDs = append(candidatePodIDs, path.Name())
 		}
 	}
