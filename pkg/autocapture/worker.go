@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/aws/eks-node-monitoring-agent/api/v1alpha1"
+	"github.com/aws/eks-node-monitoring-agent/internal/version"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/manager"
 	"github.com/aws/eks-node-monitoring-agent/pkg/util/captureguard"
@@ -27,6 +28,7 @@ const defaultCaptureTimeout = 10 * time.Minute
 type Worker struct {
 	requests <-chan manager.CaptureRequest
 	client   client.Reader
+	nodeName string
 	log      logr.Logger
 
 	// guard is shared with the NodeDiagnostic controller so the two never
@@ -50,21 +52,22 @@ type Worker struct {
 	lastCapture map[corev1.NodeConditionType]time.Time
 
 	// A field so tests can fake it.
-	collect func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error)
+	collect func(ctx context.Context, categories []v1alpha1.LogCategory, trigger Trigger, handle StepFunc) (Summary, error)
 }
 
-func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, runtimeContext *config.RuntimeContext, guard *captureguard.Guard, cooldownFile string, log logr.Logger) *Worker {
+func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, runtimeContext *config.RuntimeContext, guard *captureguard.Guard, nodeName string, cooldownFile string, log logr.Logger) *Worker {
 	w := &Worker{
 		requests:       requests,
 		client:         reader,
+		nodeName:       nodeName,
 		log:            log,
 		guard:          guard,
 		cooldown:       defaultCooldown,
 		now:            time.Now,
 		captureTimeout: defaultCaptureTimeout,
 		lastCapture:    make(map[corev1.NodeConditionType]time.Time),
-		collect: func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
-			return CollectSteps(ctx, runtimeContext, categories, handle)
+		collect: func(ctx context.Context, categories []v1alpha1.LogCategory, trigger Trigger, handle StepFunc) (Summary, error) {
+			return CollectSteps(ctx, runtimeContext, categories, trigger, handle)
 		},
 		cooldownFile: cooldownFile,
 	}
@@ -76,7 +79,7 @@ func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, run
 
 // collectRecovered turns a panic anywhere in w.collect into an error. Without
 // it a panic skips guard.Release and takes the agent down.
-func (w *Worker) collectRecovered(ctx context.Context, req manager.CaptureRequest, handle StepFunc) (summary Summary, err error) {
+func (w *Worker) collectRecovered(ctx context.Context, req manager.CaptureRequest, trigger Trigger, handle StepFunc) (summary Summary, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic: %v", r)
@@ -84,7 +87,7 @@ func (w *Worker) collectRecovered(ctx context.Context, req manager.CaptureReques
 				"condition", req.Condition, "reason", req.Reason, "stack", string(debug.Stack()))
 		}
 	}()
-	return w.collect(ctx, CategoriesFor(req.Condition), handle)
+	return w.collect(ctx, CategoriesFor(req.Condition), trigger, handle)
 }
 
 // persistCooldowns saves lastCapture. A failed write is logged and ignored: it
@@ -160,6 +163,14 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 	ctxCap, cancel := context.WithTimeout(ctx, w.captureTimeout)
 	defer cancel()
 	started := w.now()
+	trigger := Trigger{
+		Condition:  req.Condition,
+		Reason:     req.Reason,
+		Message:    req.Message,
+		At:         req.At,
+		Node:       w.nodeName,
+		NMAVersion: version.String(),
+	}
 
 	type collectResult struct {
 		summary Summary
@@ -168,7 +179,7 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 	// Buffered so the send never blocks after handle stops waiting.
 	done := make(chan collectResult, 1)
 	go func() {
-		summary, err := w.collectRecovered(ctxCap, req, func(_ context.Context, step Step) error {
+		summary, err := w.collectRecovered(ctxCap, req, trigger, func(_ context.Context, step Step) error {
 			// Per-collector detail is for debugging; the end summary is what
 			// an operator needs.
 			w.log.V(3).Info("collector collected",
@@ -197,9 +208,9 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 		return
 	case res := <-done:
 		if errors.Is(res.err, ErrLowDisk) {
-			// Keep the cooldown entry: a full disk won't clear soon,
-			// so a retry would only skip again.
-			w.log.Info("capture skipped: not enough free disk",
+			// Keep the cooldown entry: a full disk won't clear soon, so a retry
+			// would only write the trigger note again.
+			w.log.Info("capture not collected: not enough free disk",
 				"condition", req.Condition, "reason", req.Reason, "minFreePercent", minFreePercent)
 			return
 		}
