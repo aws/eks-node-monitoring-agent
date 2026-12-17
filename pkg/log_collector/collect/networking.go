@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -115,25 +114,15 @@ func systemdNetworkConfig(acc *Accessor) error {
 			[]byte(fmt.Sprintf("Failed to get network interfaces: %v\n", err))))
 	}
 
-	// Make sure the systemd-network directory exists
-	if err := os.MkdirAll(filepath.Join(acc.cfg.Destination, "networking/systemd-network"), 0755); err != nil {
-		return errors.Join(merr, err)
-	}
-
-	// Deduplicate by LinkFile to avoid processing the same file multiple times
-	processedLinkFiles := make(map[string]bool)
-
-	// Process each interface with a LinkFile
+	// Process each interface with a LinkFile, once per file name
 	for _, iface := range interfaces {
-		if iface.LinkFile == "" || processedLinkFiles[iface.LinkFile] {
-			continue
-		}
-		processedLinkFiles[iface.LinkFile] = true
-
 		// Use LinkFile basename as filename to avoid path issues
 		safeFileName := strings.ReplaceAll(filepath.Base(iface.LinkFile), "/", "_")
-		outputPath := filepath.Join("networking/systemd-network", safeFileName)
+		if iface.LinkFile == "" || dumped[safeFileName] {
+			continue
+		}
 		dumped[safeFileName] = true
+		outputPath := filepath.Join("networking/systemd-network", safeFileName)
 
 		// Just dump the entire output to the file
 		merr = errors.Join(merr,
@@ -148,8 +137,7 @@ func systemdNetworkConfig(acc *Accessor) error {
 }
 
 // networkdConfigDirs are the directories systemd-networkd and systemd-udevd
-// read units from, in precedence order. /lib only differs from /usr/lib where
-// /usr isn't merged.
+// read units from. /lib only differs from /usr/lib where /usr isn't merged.
 // see: https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html
 var networkdConfigDirs = []string{
 	"/etc/systemd/network",
@@ -163,9 +151,9 @@ var networkdConfigDirs = []string{
 // and systemd-udevd (.link) load.
 var networkdUnitSuffixes = []string{".link", ".network", ".netdev"}
 
-// networkdUnitFiles lists the unit files in networkdConfigDirs, in
-// precedence order, as host paths. Symlinks are listed, not followed: an
-// absolute target would resolve against the agent's filesystem, not the host's.
+// networkdUnitFiles lists the unit files in networkdConfigDirs as host paths.
+// Symlinks are listed, not followed: an absolute target would resolve against
+// the agent's filesystem, not the host's.
 func networkdUnitFiles(acc *Accessor) ([]string, error) {
 	var (
 		merr  error
@@ -181,12 +169,10 @@ func networkdUnitFiles(acc *Accessor) ([]string, error) {
 		}
 		for _, entry := range entries {
 			// drop-in directories are left to systemd-analyze
-			if !entry.Type().IsRegular() && entry.Type()&fs.ModeSymlink == 0 {
+			if !entry.Type().IsRegular() && entry.Type()&os.ModeSymlink == 0 {
 				continue
 			}
-			if !slices.ContainsFunc(networkdUnitSuffixes, func(suffix string) bool {
-				return strings.HasSuffix(entry.Name(), suffix)
-			}) {
+			if !slices.Contains(networkdUnitSuffixes, filepath.Ext(entry.Name())) {
 				continue
 			}
 			units = append(units, filepath.Join(dir, entry.Name()))

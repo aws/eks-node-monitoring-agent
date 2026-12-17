@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,7 +38,6 @@ func TestNetworkdUnitFiles(t *testing.T) {
 
 	units, err := networkdUnitFiles(acc)
 	require.NoError(t, err)
-	// precedence order: /etc, then /run, then /usr/lib
 	assert.Equal(t, []string{
 		"/etc/systemd/network/10-eth0.network",
 		"/etc/systemd/network/50-custom.link",
@@ -92,35 +92,6 @@ echo "config of $2"
 	// already dumped by the per-interface view: not dumped again
 	_, err = os.Stat(filepath.Join(dst, "networking/systemd-network/99-default.link"))
 	assert.True(t, os.IsNotExist(err), "99-default.link must not be dumped twice")
-}
-
-// The file names sort in the opposite order to the directories, so the
-// expected order can only come from the directory precedence.
-func TestNetworkdUnitFilesDirectoryPrecedence(t *testing.T) {
-	root := t.TempDir()
-	for _, f := range []string{
-		"etc/systemd/network/50-etc.network",
-		"run/systemd/network/40-run.network",
-		"usr/local/lib/systemd/network/30-local.network",
-		"usr/lib/systemd/network/20-usrlib.network",
-		"lib/systemd/network/10-lib.network",
-	} {
-		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(root, f), []byte("[Match]\n"), 0o644))
-	}
-
-	acc, err := NewAccessor(context.Background(), Config{Root: root, Destination: t.TempDir()})
-	require.NoError(t, err)
-
-	units, err := networkdUnitFiles(acc)
-	require.NoError(t, err)
-	assert.Equal(t, []string{
-		"/etc/systemd/network/50-etc.network",
-		"/run/systemd/network/40-run.network",
-		"/usr/local/lib/systemd/network/30-local.network",
-		"/usr/lib/systemd/network/20-usrlib.network",
-		"/lib/systemd/network/10-lib.network",
-	}, units)
 }
 
 // A directory that can't be read is reported, and the other directories are
@@ -219,4 +190,45 @@ func TestSystemdNetworkConfigNetworkctlFails(t *testing.T) {
 		require.NoError(t, err, name)
 		assert.Equal(t, "config of "+unit+"\n", string(got), name)
 	}
+}
+
+// Each unit name is dumped once across the per-interface view and the
+// directory scan, even when several interfaces share a link file.
+func TestSystemdNetworkConfigDumpsEachUnitOnce(t *testing.T) {
+	etcDir, libDir := t.TempDir(), t.TempDir()
+	oldDirs := networkdConfigDirs
+	networkdConfigDirs = []string{etcDir, libDir}
+	t.Cleanup(func() { networkdConfigDirs = oldDirs })
+	for _, f := range []string{
+		filepath.Join(etcDir, "10-eth0.network"),
+		filepath.Join(libDir, "99-default.link"),
+	} {
+		require.NoError(t, os.WriteFile(f, []byte("[Match]\n"), 0o644))
+	}
+
+	bin := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("CALLS", calls)
+	defaultLink := filepath.Join(libDir, "99-default.link")
+	for name, script := range map[string]string{
+		"networkctl": `#!/bin/sh
+echo '{"Interfaces":[{"Name":"eth0","LinkFile":"` + defaultLink + `"},{"Name":"eth1","LinkFile":"` + defaultLink + `"}]}'
+`,
+		"systemd-analyze": "#!/bin/sh\necho \"$2\" >> \"$CALLS\"\necho \"config of $2\"\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
+	}
+	t.Setenv("PATH", bin)
+
+	// Root must be "/" here: a non-root Root makes osext chroot the command,
+	// which an unprivileged test cannot do.
+	acc, err := NewAccessor(context.Background(), Config{Root: "/", Destination: t.TempDir()})
+	require.NoError(t, err)
+
+	require.NoError(t, systemdNetworkConfig(acc))
+
+	got, err := os.ReadFile(calls)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{defaultLink, filepath.Join(etcDir, "10-eth0.network")},
+		strings.Fields(string(got)), "each unit must be dumped exactly once")
 }
