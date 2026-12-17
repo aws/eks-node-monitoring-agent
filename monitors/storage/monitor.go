@@ -47,6 +47,9 @@ type StorageMonitor struct {
 	partitionWarnings map[deviceNumber]*renotify.Tracker[string]
 	partitionUsage    func(path string) (spaceUsed, inodesUsed float64, err error)
 	now               func() time.Time
+
+	xfsFreeSpace xfsFreeSpaceFunc
+	xfsRunning   map[string]<-chan struct{}
 }
 
 func buildIODelayCacheKey(id string, name string) string {
@@ -63,6 +66,8 @@ func NewStorageMonitor() *StorageMonitor {
 		partitionWarnings: map[deviceNumber]*renotify.Tracker[string]{},
 		partitionUsage:    measurePartition,
 		now:               time.Now,
+		xfsFreeSpace:      xfsFreeSpace,
+		xfsRunning:        map[string]<-chan struct{}{},
 	}
 }
 
@@ -97,7 +102,7 @@ func (m *StorageMonitor) Register(ctx context.Context, mgr monitor.Manager) erro
 		util.NewChannelHandler(m.handleVarLogMessages, var_log_messages),
 		util.NewChannelHandler(m.handleKubeletLogs, kubelet_logs),
 		util.NewChannelHandler(m.handleBlockDeviceIOErrors, dmesg),
-		util.NewChannelHandler(func(time.Time) error { return m.handleXFS() }, util.TimeTickWithJitterContext(ctx, 10*time.Minute)),
+		util.NewChannelHandler(func(time.Time) error { return m.handleXFS(ctx) }, util.TimeTickWithJitterContext(ctx, 10*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleIODelays() }, util.TimeTickWithJitterContext(ctx, 10*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handlePartitionUsage() }, util.TimeTickWithJitterContext(ctx, 10*time.Minute)),
 	} {
@@ -200,36 +205,89 @@ func (m *StorageMonitor) handleBlockDeviceIOErrors(line string) error {
 
 var avgFreeExtent = regexp.MustCompile(`average free extent size ([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)`)
 
-func (m *StorageMonitor) handleXFS() error {
+const xfsCheckTimeout = 30 * time.Second
+
+// xfsFreeSpaceFunc returns the free space summary and a channel closed when the process exits.
+type xfsFreeSpaceFunc func(ctx context.Context, mountpoint string) ([]byte, <-chan struct{}, error)
+
+// xfs_spaceman reads the mounted filesystem, unlike xfs_db on the device,
+// which forces a full filesystem sync that can block for minutes under load.
+func xfsFreeSpace(ctx context.Context, mountpoint string) ([]byte, <-chan struct{}, error) {
+	return osext.NewExec(config.HostRoot()).OutputTracked(ctx, xfsCheckTimeout, "xfs_spaceman", "-c", "freesp -s", mountpoint)
+}
+
+// xfsMountpoints returns one host-relative mountpoint per XFS device. Any
+// mount gives the same answer, but a top-level mount is preferred over a bind
+// mount of a subdirectory or file.
+func xfsMountpoints(infos []*mountinfo.Info, hostRoot string) map[string]string {
+	paths := map[string]string{}
+	topLevel := map[string]bool{}
+	for _, info := range infos {
+		path, ok := hostRelative(info.Mountpoint, hostRoot)
+		if !ok {
+			continue
+		}
+		if _, seen := paths[info.Source]; seen && (topLevel[info.Source] || info.Root != "/") {
+			continue
+		}
+		paths[info.Source], topLevel[info.Source] = path, info.Root == "/"
+	}
+	return paths
+}
+
+func hostRelative(path, hostRoot string) (string, bool) {
+	if hostRoot == "/" || hostRoot == "" {
+		return path, true
+	}
+	rel, err := filepath.Rel(hostRoot, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return filepath.Join("/", rel), true
+}
+
+func (m *StorageMonitor) handleXFS(ctx context.Context) error {
 	xfsInfo, err := mountinfo.GetMounts(func(info *mountinfo.Info) (skip, stop bool) {
 		return info.FSType != "xfs", false
 	})
 	if err != nil {
 		return err
 	}
-	uniqueXfsInfo := map[string]*mountinfo.Info{}
-	for _, xfs := range xfsInfo {
-		uniqueXfsInfo[xfs.Source] = xfs
-	}
-	exec := osext.NewExec(config.HostRoot())
-	for xfs := range uniqueXfsInfo {
-		xfsInfoBytes, err := exec.Command("xfs_db", "-r", "-c", "freesp -s", xfs).Output()
-		if err != nil {
-			return err
-		}
-		for _, line := range strings.Split(string(xfsInfoBytes), "\n") {
-			if matches := avgFreeExtent.FindStringSubmatch(line); len(matches) > 0 {
-				avgSize, err := strconv.ParseFloat(matches[1], 64)
-				if err != nil {
-					// skip the filesystem if we could not properly parse the
-					// average size from the string.
-					continue
-				}
-				m.checkXFS(avgSize)
+	return m.checkXFSMounts(ctx, xfsInfo, config.HostRoot())
+}
+
+func (m *StorageMonitor) checkXFSMounts(ctx context.Context, xfsInfo []*mountinfo.Info, hostRoot string) error {
+	var merr error
+	for source, mountpoint := range xfsMountpoints(xfsInfo, hostRoot) {
+		if exited, ok := m.xfsRunning[source]; ok {
+			select {
+			case <-exited:
+				delete(m.xfsRunning, source)
+			default:
+				// a timed out run is still stuck, don't stack another.
+				m.log.Info("skipping XFS check, previous run still outstanding", "source", source)
+				continue
 			}
 		}
+		out, exited, err := m.xfsFreeSpace(ctx, mountpoint)
+		if err != nil {
+			if exited != nil {
+				m.xfsRunning[source] = exited
+			}
+			merr = errors.Join(merr, fmt.Errorf("checking XFS free space on %s (%s): %w", source, mountpoint, err))
+			continue
+		}
+		matches := avgFreeExtent.FindSubmatch(out)
+		if matches == nil {
+			continue
+		}
+		avgSize, err := strconv.ParseFloat(string(matches[1]), 64)
+		if err != nil {
+			continue
+		}
+		m.checkXFS(avgSize)
 	}
-	return nil
+	return merr
 }
 
 func (m *StorageMonitor) checkXFS(avgSize float64) error {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/api/monitor/resource"
+	"github.com/aws/eks-node-monitoring-agent/pkg/config"
 	"github.com/aws/eks-node-monitoring-agent/pkg/observer"
 )
 
@@ -413,4 +414,165 @@ func TestCheckPartition(t *testing.T) {
 
 	usageErr = errors.New("statfs failed")
 	assert.Error(t, mon.checkPartition(p))
+}
+
+func TestXFSMountpoints(t *testing.T) {
+	mounts := []*mountinfo.Info{
+		{Source: "/dev/nvme0n1p1", Mountpoint: "/etc/hosts", Root: "/var/lib/kubelet/pods/a/etc-hosts"}, // the agent's own mount
+		{Source: "/dev/nvme0n1p1", Mountpoint: "/host/var/lib/kubelet/pods/a/volumes/x", Root: "/var/lib/kubelet/pods/a/volumes/x"},
+		{Source: "/dev/nvme0n1p1", Mountpoint: "/host", Root: "/"},
+		{Source: "/dev/nvme1n1", Mountpoint: "/host/var", Root: "/var"}, // the Bottlerocket layout
+		{Source: "/dev/nvme1n1", Mountpoint: "/host/local", Root: "/"},
+		{Source: "/dev/nvme1n1", Mountpoint: "/host/opt", Root: "/opt"},
+		{Source: "/dev/nvme2n1", Mountpoint: "/etc/resolv.conf", Root: "/x"}, // the agent's own mount
+	}
+	assert.Equal(t, map[string]string{
+		"/dev/nvme0n1p1": "/",
+		"/dev/nvme1n1":   "/local",
+	}, xfsMountpoints(mounts, "/host"))
+
+	t.Run("host root is /", func(t *testing.T) {
+		got := xfsMountpoints([]*mountinfo.Info{
+			{Source: "/dev/a", Mountpoint: "/var/lib/sub", Root: "/sub"},
+			{Source: "/dev/a", Mountpoint: "/", Root: "/"},
+		}, "/")
+		assert.Equal(t, map[string]string{"/dev/a": "/"}, got)
+	})
+
+	t.Run("first top level mount wins", func(t *testing.T) {
+		got := xfsMountpoints([]*mountinfo.Info{
+			{Source: "/dev/a", Mountpoint: "/b", Root: "/"},
+			{Source: "/dev/a", Mountpoint: "/a", Root: "/"},
+		}, "/")
+		assert.Equal(t, map[string]string{"/dev/a": "/b"}, got)
+	})
+
+	t.Run("falls back to a bind mount when no top level mount exists", func(t *testing.T) {
+		got := xfsMountpoints([]*mountinfo.Info{
+			{Source: "/dev/a", Mountpoint: "/host/var/lib/zz", Root: "/zz"},
+			{Source: "/dev/a", Mountpoint: "/host/var/lib", Root: "/yy"},
+		}, "/host")
+		assert.Equal(t, map[string]string{"/dev/a": "/var/lib/zz"}, got)
+	})
+}
+
+func TestCheckXFSMounts(t *testing.T) {
+	ctx := context.Background()
+	mounts := []*mountinfo.Info{
+		{Source: "/dev/a", Mountpoint: "/", Root: "/"},
+		{Source: "/dev/b", Mountpoint: "/data", Root: "/"},
+	}
+	const small = "total free extents 100\ntotal free blocks 500\naverage free extent size 5\n"
+	const large = "average free extent size 4096\n"
+
+	newMonitor := func(fn xfsFreeSpaceFunc) (*StorageMonitor, *mockManager) {
+		mgr := &mockManager{res: make(chan monitor.Condition, 5)}
+		mon := NewStorageMonitor()
+		mon.manager = mgr
+		mon.xfsFreeSpace = fn
+		return mon, mgr
+	}
+
+	t.Run("runs xfs_spaceman style call against the mountpoint and notifies", func(t *testing.T) {
+		var calls []string
+		mon, mgr := newMonitor(func(_ context.Context, mp string) ([]byte, <-chan struct{}, error) {
+			calls = append(calls, mp)
+			if mp == "/" {
+				return []byte(small), closedChan(), nil
+			}
+			return []byte(large), closedChan(), nil
+		})
+		require.NoError(t, mon.checkXFSMounts(ctx, mounts, "/"))
+		assert.ElementsMatch(t, []string{"/", "/data"}, calls)
+		require.Len(t, mgr.res, 1)
+		assert.Equal(t, "XFSSmallAverageClusterSize", (<-mgr.res).Reason)
+	})
+
+	t.Run("a failing filesystem does not skip the others", func(t *testing.T) {
+		// every filesystem fails, so the number of calls does not depend on
+		// which one the map hands back first.
+		all := append(mounts, &mountinfo.Info{Source: "/dev/c", Mountpoint: "/log", Root: "/"})
+		var calls []string
+		mon, _ := newMonitor(func(_ context.Context, mp string) ([]byte, <-chan struct{}, error) {
+			calls = append(calls, mp)
+			return nil, closedChan(), errors.New("boom " + mp)
+		})
+		err := mon.checkXFSMounts(ctx, all, "/")
+		assert.ElementsMatch(t, []string{"/", "/data", "/log"}, calls)
+		for _, mp := range []string{"/", "/data", "/log"} {
+			assert.ErrorContains(t, err, "boom "+mp)
+		}
+	})
+
+	t.Run("a successful run does not block the next cycle", func(t *testing.T) {
+		calls := 0
+		mon, _ := newMonitor(func(context.Context, string) ([]byte, <-chan struct{}, error) {
+			calls++
+			return []byte(large), closedChan(), nil
+		})
+		for i := 0; i < 3; i++ {
+			require.NoError(t, mon.checkXFSMounts(ctx, mounts, "/"))
+		}
+		assert.Equal(t, 6, calls)
+	})
+
+	t.Run("does not start another run while a timed out one is still outstanding", func(t *testing.T) {
+		stuck := make(chan struct{})
+		calls := 0
+		mon, _ := newMonitor(func(_ context.Context, mp string) ([]byte, <-chan struct{}, error) {
+			calls++
+			return nil, stuck, errors.New("timed out")
+		})
+		one := mounts[:1]
+		assert.Error(t, mon.checkXFSMounts(ctx, one, "/"))
+		assert.NoError(t, mon.checkXFSMounts(ctx, one, "/"))
+		assert.Equal(t, 1, calls)
+
+		close(stuck)
+		assert.Error(t, mon.checkXFSMounts(ctx, one, "/"))
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestCheckXFSMountsOutput(t *testing.T) {
+	for name, out := range map[string]string{
+		"no summary line": "from      to extents  blocks    pct\n",
+		"empty":           "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr := &mockManager{res: make(chan monitor.Condition, 1)}
+			mon := NewStorageMonitor()
+			mon.manager = mgr
+			mon.xfsFreeSpace = func(context.Context, string) ([]byte, <-chan struct{}, error) {
+				return []byte(out), closedChan(), nil
+			}
+			assert.NoError(t, mon.checkXFSMounts(context.Background(), []*mountinfo.Info{{Source: "/dev/a", Mountpoint: "/", Root: "/"}}, "/"))
+			assert.Empty(t, mgr.res)
+		})
+	}
+}
+
+// TestXFSFreeSpaceExec runs the real command path against a stub xfs_spaceman.
+func TestXFSFreeSpaceExec(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	// one argument per line, so that 'freesp -s' is seen as a single argument
+	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho 'average free extent size 3.5'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "xfs_spaceman"), []byte(stub), 0o755))
+	t.Setenv(config.HOST_ROOT_ENV, "/")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	out, exited, err := xfsFreeSpace(context.Background(), "/data")
+	require.NoError(t, err)
+	<-exited
+	assert.Contains(t, string(out), "average free extent size 3.5")
+	args, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-c", "freesp -s", "/data"}, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"))
+}
+
+func closedChan() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
 }
