@@ -217,6 +217,8 @@ func TestWrapper(t *testing.T, Testenv env.Environment) {
 	// runs alone to avoid disturbing other tests on the node.
 	Testenv.Test(t, monitors.NetworkingMonitor())
 
+	Testenv.Test(t, addon.DCGMInjectionDisabled(awsCfg))
+
 	// test the addon configuration if the agent is installed as an EKS Addon.
 	// this is disruptive, so it must run alone.
 	Testenv.Test(t, addon.ConfigurationValues(awsCfg))
