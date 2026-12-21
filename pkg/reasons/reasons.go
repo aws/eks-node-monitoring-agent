@@ -74,6 +74,10 @@ var (
 		template:        "NvidiaFabricError",
 		defaultSeverity: "Fatal",
 	}
+	NvidiaFabricWarning = ReasonMeta{
+		template:        "NvidiaFabricWarning",
+		defaultSeverity: "Warning",
+	}
 	NvidiaLibraryNotFound = ReasonMeta{
 		template:        "NvidiaLibraryNotFound",
 		defaultSeverity: "Warning",
@@ -223,6 +227,10 @@ var (
 		template:        "ConntrackExceeded",
 		defaultSeverity: "Warning",
 	}
+	CoreDNSCorefileAgentUnavailable = ReasonMeta{
+		template:        "CoreDNSCorefileAgentUnavailable",
+		defaultSeverity: "Warning",
+	}
 	CoreDNSCorefileReloadFailed = ReasonMeta{
 		template:        "CoreDNSCorefileReloadFailed",
 		defaultSeverity: "Warning",
@@ -249,6 +257,10 @@ var (
 	}
 	EFARailCountMismatch = ReasonMeta{
 		template:        "EFARailCountMismatch",
+		defaultSeverity: "Warning",
+	}
+	ENADriverReset = ReasonMeta{
+		template:        "ENADriverReset",
 		defaultSeverity: "Warning",
 	}
 	IPAMDInconsistentState = ReasonMeta{
@@ -370,6 +382,10 @@ var (
 		template:        "KubeletDiskUsageSlow",
 		defaultSeverity: "Warning",
 	}
+	PartitionNearlyFull = ReasonMeta{
+		template:        "PartitionNearlyFull",
+		defaultSeverity: "Warning",
+	}
 	XFSSmallAverageClusterSize = ReasonMeta{
 		template:        "XFSSmallAverageClusterSize",
 		defaultSeverity: "Warning",
@@ -397,6 +413,7 @@ var byName = map[string]ReasonMeta{
 	"NvidiaDriverNotResponding":            NvidiaDriverNotResponding,
 	"NvidiaDriverUnresponsive":             NvidiaDriverUnresponsive,
 	"NvidiaFabricError":                    NvidiaFabricError,
+	"NvidiaFabricWarning":                  NvidiaFabricWarning,
 	"NvidiaLibraryNotFound":                NvidiaLibraryNotFound,
 	"NvidiaNCCLError":                      NvidiaNCCLError,
 	"NvidiaNVLinkError":                    NvidiaNVLinkError,
@@ -432,6 +449,7 @@ var byName = map[string]ReasonMeta{
 	"BandwidthInExceeded":                  BandwidthInExceeded,
 	"BandwidthOutExceeded":                 BandwidthOutExceeded,
 	"ConntrackExceeded":                    ConntrackExceeded,
+	"CoreDNSCorefileAgentUnavailable":      CoreDNSCorefileAgentUnavailable,
 	"CoreDNSCorefileReloadFailed":          CoreDNSCorefileReloadFailed,
 	"CoreDNSCorefileRevertedToBaseline":    CoreDNSCorefileRevertedToBaseline,
 	"CoreDNSCorefileRevertedToLastApplied": CoreDNSCorefileRevertedToLastApplied,
@@ -439,6 +457,7 @@ var byName = map[string]ReasonMeta{
 	"EFADriverNotLoaded":                   EFADriverNotLoaded,
 	"EFAErrorMetric":                       EFAErrorMetric,
 	"EFARailCountMismatch":                 EFARailCountMismatch,
+	"ENADriverReset":                       ENADriverReset,
 	"IPAMDInconsistentState":               IPAMDInconsistentState,
 	"IPAMDNoIPs":                           IPAMDNoIPs,
 	"IPAMDNotReady":                        IPAMDNotReady,
@@ -468,5 +487,6 @@ var byName = map[string]ReasonMeta{
 	"EtcHostsMountFailed":                  EtcHostsMountFailed,
 	"IODelays":                             IODelays,
 	"KubeletDiskUsageSlow":                 KubeletDiskUsageSlow,
+	"PartitionNearlyFull":                  PartitionNearlyFull,
 	"XFSSmallAverageClusterSize":           XFSSmallAverageClusterSize,
 }
