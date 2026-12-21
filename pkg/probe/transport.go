@@ -27,6 +27,9 @@ const (
 type Result struct {
 	Outcome Outcome
 	Detail  string
+	// Refused is set when the connection was refused, meaning nothing is
+	// listening at the address. A timeout or an error response is not refused.
+	Refused bool
 }
 
 // Transport executes a single check against its target.

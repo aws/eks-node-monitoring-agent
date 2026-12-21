@@ -2,10 +2,12 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aws/eks-node-monitoring-agent/api/probe"
@@ -58,7 +60,7 @@ func (t *HTTPLoopbackTransport) Do(ctx context.Context, check probe.Check) Resul
 			// attribute this to the probed agent.
 			return Result{Outcome: OutcomeUnknown, Detail: fmt.Sprintf("check canceled: %v", ctx.Err())}
 		}
-		return Result{Outcome: OutcomeUnhealthy, Detail: fmt.Sprintf("GET %s: %v", url, err)}
+		return Result{Outcome: OutcomeUnhealthy, Detail: fmt.Sprintf("GET %s: %v", url, err), Refused: errors.Is(err, syscall.ECONNREFUSED)}
 	}
 	defer resp.Body.Close()
 
