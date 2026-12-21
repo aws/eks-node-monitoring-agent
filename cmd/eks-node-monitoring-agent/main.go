@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -118,7 +119,7 @@ func run() error {
 		return err
 	}
 
-	logger := newLogger(verbosity).WithValues("hostname", hostname)
+	logger := newLogger(os.Stderr, verbosity).WithValues("hostname", hostname)
 	log.SetLogger(logger)
 
 	logger.Info("starting eks-node-monitoring-agent", "version", version.String())
@@ -476,7 +477,7 @@ func registeredCheck(registered <-chan struct{}) healthz.Checker {
 // higher verbosity flag enables more verbose lines. zap only names levels down to debug (-1), so
 // anything more verbose (V(2)+ -> -2 and below) would otherwise render as "Level(-2)"; clampLevel
 // labels those as "debug". The level threshold still controls which V(n) lines are emitted.
-func newLogger(verbosity int) logr.Logger {
+func newLogger(w io.Writer, verbosity int) logr.Logger {
 	clampLevel := func(l zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
 		if l < zapcore.DebugLevel {
 			l = zapcore.DebugLevel
@@ -484,6 +485,7 @@ func newLogger(verbosity int) logr.Logger {
 		enc.AppendString(l.String())
 	}
 	return zap.New(
+		zap.WriteTo(w),
 		zap.Level(zapraw.NewAtomicLevelAt(zapcore.Level(-verbosity))),
 		zap.JSONEncoder(func(ec *zapcore.EncoderConfig) { ec.EncodeLevel = clampLevel }),
 	)
@@ -498,7 +500,7 @@ func parseFlags() error {
 	flagSet.StringVar(&controllerHealthProbeAddress, "probe-address", ":8081", "Address for the controller runtime health probe endpoints")
 	flagSet.StringVar(&controllerMetricsAddress, "metrics-address", ":8080", "Address for the controller runtime metrics endpoint")
 	flagSet.StringVar(&controllerPprofAddress, "pprof-address", "", "Address for the controller runtime pprof endpoint (default disabled)")
-	flagSet.IntVarP(&verbosity, "verbosity", "v", 2, "Logging verbosity level")
+	flagSet.IntVarP(&verbosity, "verbosity", "v", 0, "Logging verbosity level: 0 logs info and above; 1 and higher add progressively more debug output")
 	return flagSet.Parse(os.Args[1:])
 }
 
