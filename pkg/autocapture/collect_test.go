@@ -307,6 +307,7 @@ func TestCollectSteps_FreeDiskIsCheckedOnStepRoot(t *testing.T) {
 	deps.stepRoot = filepath.Join(t.TempDir(), "not", "yet", "there")
 	var asked []string
 	deps.freeDisk = func(dir string) (uint64, uint64, error) {
+		require.DirExists(t, dir, "the check must run on the created step root")
 		asked = append(asked, dir)
 		return testTotal, testTotal, nil
 	}
@@ -319,9 +320,8 @@ func TestCollectSteps_FreeDiskIsCheckedOnStepRoot(t *testing.T) {
 	}
 }
 
-func TestCollectSteps_UnusableStepRootFallsBackToTempDir(t *testing.T) {
+func TestCollectSteps_UnusableStepRootSkipsTheCapture(t *testing.T) {
 	deps, _ := testDeps(t, fixture())
-	tmp := os.TempDir()
 	blocker := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
 	deps.stepRoot = filepath.Join(blocker, "steps")
@@ -330,22 +330,30 @@ func TestCollectSteps_UnusableStepRootFallsBackToTempDir(t *testing.T) {
 		asked = append(asked, dir)
 		return testTotal, testTotal, nil
 	}
-	var dirs []string
-	summary, err := runSteps(context.Background(), deps, func(_ context.Context, step Step) error {
-		dirs = append(dirs, step.Dir)
+	handled := 0
+	summary, err := runSteps(context.Background(), deps, func(context.Context, Step) error {
+		handled++
 		return nil
 	})
-	require.NoError(t, err)
-	assert.Equal(t, 5, summary.Steps)
-	assert.Zero(t, summary.Failed)
-	require.Len(t, dirs, 5)
-	for _, dir := range dirs {
-		assert.Equal(t, tmp, filepath.Dir(dir))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), deps.stepRoot)
+	assert.Zero(t, summary.Steps)
+	assert.Zero(t, handled)
+	assert.Empty(t, asked, "the disk check must not move to another filesystem")
+	requireEmptyDir(t, os.TempDir())
+}
+
+func TestCollectSteps_ReadOnlyStepRootSkipsTheCapture(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores folder permissions")
 	}
-	for _, dir := range asked {
-		assert.Equal(t, tmp, dir)
-	}
-	requireEmptyDir(t, tmp)
+	deps, root := testDeps(t, fixture())
+	require.NoError(t, os.Chmod(root, 0o500))
+	t.Cleanup(func() { os.Chmod(root, 0o700) })
+
+	summary, err := runSteps(context.Background(), deps, func(context.Context, Step) error { return nil })
+	require.Error(t, err)
+	assert.Zero(t, summary.Steps)
 }
 
 func TestFreeDiskBytes(t *testing.T) {

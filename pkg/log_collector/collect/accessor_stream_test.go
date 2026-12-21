@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/aws/eks-node-monitoring-agent/pkg/log_collector/collect"
+	"github.com/aws/eks-node-monitoring-agent/pkg/osext"
 )
 
 func newStreamAccessor(t *testing.T) (*collect.Accessor, string) {
@@ -74,6 +75,11 @@ func TestCommandOutput_FailureLeavesNoOutput(t *testing.T) {
 		assert.NotContains(t, err.Error(), "earlier", "the tail is this command's output only")
 		assert.Equal(t, "earlier\n", readFile(t, filepath.Join(dst, "a.txt")))
 	})
+	t.Run("a failed command keeps what an earlier command wrote", func(t *testing.T) {
+		require.NoError(t, acc.CommandOutput([]string{"echo", "earlier"}, "k.txt", collect.CommandOptionsNone))
+		require.Error(t, acc.CommandOutput(failing, "k.txt", collect.CommandOptionsNone))
+		assert.Equal(t, "earlier\n", readFile(t, filepath.Join(dst, "k.txt")))
+	})
 	t.Run("no stderr reports the stderr tail", func(t *testing.T) {
 		err := acc.CommandOutput(failing, "n.txt", collect.CommandOptionsNoStderr)
 		require.Error(t, err)
@@ -110,4 +116,69 @@ func TestCommandOutput_DoesNotBufferOutput(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(size), info.Size())
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "the output must not be held in memory")
+}
+
+func TestCommandOutput_TimeoutKeepsEarlierOutput(t *testing.T) {
+	dst := t.TempDir()
+	acc, err := collect.NewAccessor(context.Background(), collect.Config{
+		Root:           "/",
+		Destination:    dst,
+		CommandTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, acc.CommandOutput([]string{"echo", "earlier"}, "t.txt", collect.CommandOptionsNone))
+	require.ErrorIs(t, acc.CommandOutput([]string{"sleep", "30"}, "t.txt", collect.CommandOptionsNone), osext.ErrTimeout)
+	assert.Equal(t, "earlier\n", readFile(t, filepath.Join(dst, "t.txt")))
+	entries, err := os.ReadDir(dst)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "t.txt", entries[0].Name())
+}
+
+func TestCommandOutput_FailureCreatesNoFolder(t *testing.T) {
+	for _, opts := range []collect.CommandOptions{collect.CommandOptionsNone, collect.CommandOptionsAppend} {
+		acc, dst := newStreamAccessor(t)
+		require.Error(t, acc.CommandOutput([]string{"sh", "-c", "echo partial; exit 1"}, "gpu/deep/x.log", opts))
+		entries, err := os.ReadDir(dst)
+		require.NoError(t, err)
+		assert.Empty(t, entries, "options %d", opts)
+	}
+}
+
+func TestCommandOutput_LeavesOnlyTheDestination(t *testing.T) {
+	acc, dst := newStreamAccessor(t)
+
+	require.NoError(t, acc.CommandOutput([]string{"echo", "ok"}, "ok.txt", collect.CommandOptionsNone))
+	require.NoError(t, acc.CommandOutput([]string{"echo", "more"}, "ok.txt", collect.CommandOptionsAppend))
+	require.Error(t, acc.CommandOutput([]string{"sh", "-c", "exit 1"}, "bad.txt", collect.CommandOptionsNone))
+
+	entries, err := os.ReadDir(dst)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.Equal(t, []string{"ok.txt"}, names)
+
+	info, err := os.Stat(filepath.Join(dst, "ok.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
+func TestCommandOutput_AppendTimeoutKillsLeftoverChildren(t *testing.T) {
+	dst := t.TempDir()
+	acc, err := collect.NewAccessor(context.Background(), collect.Config{
+		Root:           "/",
+		Destination:    dst,
+		CommandTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, acc.CommandOutput([]string{"echo", "earlier"}, "a.txt", collect.CommandOptionsAppend))
+	late := []string{"sh", "-c", "(sleep 2; echo late) & sleep 30"}
+	require.ErrorIs(t, acc.CommandOutput(late, "a.txt", collect.CommandOptionsAppend), osext.ErrTimeout)
+	time.Sleep(2500 * time.Millisecond)
+
+	assert.Equal(t, "earlier\n", readFile(t, filepath.Join(dst, "a.txt")))
 }

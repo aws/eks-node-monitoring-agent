@@ -10,6 +10,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPkgsKeepsTheListWhenOnlyRPMExists(t *testing.T) {
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "rpm"), []byte("#!/bin/sh\necho kernel-6.1\n"), 0o755))
+	t.Setenv("PATH", bin)
+
+	dst := t.TempDir()
+	acc, err := NewAccessor(context.Background(), Config{Root: "/", Destination: dst})
+	require.NoError(t, err)
+
+	require.NoError(t, pkgs(acc))
+	got, err := os.ReadFile(filepath.Join(dst, "system/pkglist.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "kernel-6.1\n", string(got))
+}
+
 // procps 4.0.7 made 'sysctl --all' exit 1 when any key cannot be read, which
 // failed every capture on hosts with unset ipv6 stable_secret keys.
 func TestSysctlPartialReadFailure(t *testing.T) {

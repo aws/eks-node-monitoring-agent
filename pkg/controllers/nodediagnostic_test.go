@@ -435,7 +435,7 @@ func TestCollectLogsBounded_OutstandingRunIsNotRestarted(t *testing.T) {
 	// second attempt must report the outstanding run rather than start another.
 	_, _, err = c.collectLogsBounded(context.Background(), nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "already running")
+	assert.Contains(t, err.Error(), "log collection by a previous NodeDiagnostic is already running")
 	assert.Contains(t, err.Error(), "not starting another")
 	assert.NotContains(t, err.Error(), "timed out",
 		"the skip must be reported as a skip, not as a fresh timeout")
@@ -444,7 +444,7 @@ func TestCollectLogsBounded_OutstandingRunIsNotRestarted(t *testing.T) {
 
 	// once the abandoned collection returns, the next attempt runs normally.
 	close(release)
-	require.Eventually(t, func() bool { return c.guard.TryAcquire() },
+	require.Eventually(t, func() bool { return c.guard.TryAcquire("test") },
 		time.Second, 10*time.Millisecond, "the slot must be released when the collection returns")
 	c.guard.Release()
 
@@ -630,9 +630,9 @@ func TestGuardBusyError_ShouldWait(t *testing.T) {
 		want    bool
 	}{
 		{"unknown hold time", guardBusyError{}, time.Minute, true},
-		{"known, below timeout", guardBusyError{held: 10 * time.Second, heldKnown: true}, time.Minute, true},
-		{"known, exactly timeout", guardBusyError{held: time.Minute, heldKnown: true}, time.Minute, false},
-		{"known, above timeout", guardBusyError{held: 2 * time.Minute, heldKnown: true}, time.Minute, false},
+		{"known, below timeout", guardBusyError{hold: heldSince(10 * time.Second)}, time.Minute, true},
+		{"known, exactly timeout", guardBusyError{hold: heldSince(time.Minute)}, time.Minute, false},
+		{"known, above timeout", guardBusyError{hold: heldSince(2 * time.Minute)}, time.Minute, false},
 		{"unknown, zero timeout", guardBusyError{}, 0, true},
 	}
 	for _, tt := range tests {
@@ -645,7 +645,7 @@ func TestGuardBusyError_ShouldWait(t *testing.T) {
 func TestHandleLogCapture_GuardHeldShorterThanTimeout_Requeues(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 
 	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
 
@@ -658,10 +658,20 @@ func TestHandleLogCapture_GuardHeldShorterThanTimeout_Requeues(t *testing.T) {
 	assert.Zero(t, calls.Load())
 }
 
+func heldSince(d time.Duration) *captureguard.Hold {
+	return &captureguard.Hold{Holder: "test", Since: time.Now().Add(-d)}
+}
+
+func TestGuardBusyError_UnknownHolder(t *testing.T) {
+	err := &guardBusyError{}
+	assert.Equal(t, "another log collection is already running; not starting another until it finishes", err.Error())
+	assert.True(t, err.shouldWait(time.Minute))
+}
+
 func TestHandleLogCapture_GuardHeldLongerThanTimeout_Fails(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, 20*time.Millisecond, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("automatic log capture (KernelReady)"))
 	time.Sleep(50 * time.Millisecond)
 
 	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
@@ -672,6 +682,7 @@ func TestHandleLogCapture_GuardHeldLongerThanTimeout_Fails(t *testing.T) {
 	require.NotNil(t, status)
 	require.NotNil(t, status.State.Completed)
 	assert.Equal(t, v1alpha1.CaptureStateFailure, status.State.Completed.Reason)
+	assert.Contains(t, status.State.Completed.Message, "log collection by automatic log capture (KernelReady) has not returned")
 	assert.Contains(t, status.State.Completed.Message, "blocked on host I/O")
 	assert.Contains(t, status.State.Completed.Message, "not starting another until it does")
 	assert.Zero(t, calls.Load())
@@ -680,7 +691,7 @@ func TestHandleLogCapture_GuardHeldLongerThanTimeout_Fails(t *testing.T) {
 func TestHandleLogCapture_RunsAfterGuardIsReleased(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 	requeueAfter, err := c.handleLogCapture(context.Background(), nd)
 	require.NoError(t, err)
 	require.Equal(t, guardBusyRetryInterval, requeueAfter)
@@ -703,7 +714,7 @@ func TestHandleLogCapture_RunsAfterGuardIsReleased(t *testing.T) {
 func TestHandleLogCapture_StartedAtIsKeptAcrossRetries(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 
 	_, err := c.handleLogCapture(context.Background(), nd)
 	require.NoError(t, err)
@@ -720,7 +731,7 @@ func TestHandleLogCapture_StartedAtIsKeptAcrossRetries(t *testing.T) {
 func TestHandleLogCapture_NewGenerationRestartsClock(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 	_, err := c.handleLogCapture(context.Background(), nd)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), c.waitingGeneration)
@@ -738,7 +749,7 @@ func TestHandleLogCapture_NewGenerationRestartsClock(t *testing.T) {
 func TestReconcile_GuardBusy_RequeuesAfterRetryInterval(t *testing.T) {
 	var calls atomic.Int32
 	c, nd := newLogCaptureFixture(t, time.Minute, &calls)
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 
 	result, err := c.Reconcile(context.Background(), nd)
 
@@ -763,7 +774,7 @@ func TestReconcile_GuardBusy_PacketCaptureIsNotRerunByRequeue(t *testing.T) {
 		packetCalls.Add(1)
 		return nil, nil
 	}
-	require.True(t, c.guard.TryAcquire())
+	require.True(t, c.guard.TryAcquire("test"))
 
 	for i := 0; i < 2; i++ {
 		result, err := c.Reconcile(context.Background(), nd)

@@ -49,6 +49,9 @@ type Worker struct {
 	// No lock needed: only handle touches the map, on Start's one goroutine.
 	lastCapture map[corev1.NodeConditionType]time.Time
 
+	stepRoot     string
+	cleanupEvery time.Duration
+
 	// A field so tests can fake it.
 	collect func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error)
 }
@@ -63,10 +66,12 @@ func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, run
 		now:            time.Now,
 		captureTimeout: defaultCaptureTimeout,
 		lastCapture:    make(map[corev1.NodeConditionType]time.Time),
-		collect: func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
-			return CollectSteps(ctx, runtimeContext, categories, handle)
-		},
-		cooldownFile: cooldownFile,
+		stepRoot:       defaultStepRoot(),
+		cleanupEvery:   staleStepAge,
+		cooldownFile:   cooldownFile,
+	}
+	w.collect = func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
+		return CollectSteps(ctx, runtimeContext, w.stepRoot, categories, handle)
 	}
 	if cooldownFile != "" {
 		w.lastCapture = loadCooldowns(cooldownFile, w.now(), w.cooldown, log)
@@ -103,10 +108,17 @@ func (w *Worker) persistCooldowns() {
 // failed capture must never take monitoring down.
 func (w *Worker) Start(ctx context.Context) error {
 	w.log.Info("starting auto log capture worker")
+	cleanStaleStepDirs(w.log, w.stepRoot, w.now())
+	// A capture killed by an OOM kill leaves a folder too young for the cleanup
+	// at the next start, and the next capture may never come.
+	cleanup := time.NewTicker(w.cleanupEvery)
+	defer cleanup.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-cleanup.C:
+			cleanStaleStepDirs(w.log, w.stepRoot, w.now())
 		case req := <-w.requests:
 			w.handle(ctx, req)
 		}
@@ -148,9 +160,12 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 		"bucket", bucket)
 
 	// The NodeDiagnostic controller shares this guard, so their load never stacks.
-	if !w.guard.TryAcquire() {
-		w.log.Info("capture skipped: another log collection is running",
-			"condition", req.Condition, "reason", req.Reason)
+	if !w.guard.TryAcquire(fmt.Sprintf("automatic log capture (%s)", req.Condition)) {
+		kv := []any{"condition", req.Condition, "reason", req.Reason}
+		if hold, ok := w.guard.Current(); ok {
+			kv = append(kv, "heldBy", hold.Holder, "heldFor", hold.HeldFor().Truncate(time.Second))
+		}
+		w.log.Info("capture skipped: another log collection is running", kv...)
 		// Nothing was collected, so don't let this skip start a cooldown.
 		delete(w.lastCapture, req.Condition)
 		w.persistCooldowns()

@@ -37,13 +37,20 @@ type countingSink struct {
 	counts map[string]int
 	// errs is optional; when set, Error also keeps the error for each message.
 	errs map[string]error
+	// kvs is optional; when set, Info also keeps the last key-values for each message.
+	kvs map[string][]any
 }
 
-func (s *countingSink) Init(logr.RuntimeInfo)                 {}
-func (s *countingSink) Enabled(int) bool                      { return true }
-func (s *countingSink) WithValues(...any) logr.LogSink        { return s }
-func (s *countingSink) WithName(string) logr.LogSink          { return s }
-func (s *countingSink) Info(level int, msg string, kv ...any) { s.counts[msg]++ }
+func (s *countingSink) Init(logr.RuntimeInfo)          {}
+func (s *countingSink) Enabled(int) bool               { return true }
+func (s *countingSink) WithValues(...any) logr.LogSink { return s }
+func (s *countingSink) WithName(string) logr.LogSink   { return s }
+func (s *countingSink) Info(level int, msg string, kv ...any) {
+	s.counts[msg]++
+	if s.kvs != nil {
+		s.kvs[msg] = kv
+	}
+}
 func (s *countingSink) Error(err error, msg string, kv ...any) {
 	s.counts[msg]++
 	if s.errs != nil {
@@ -123,6 +130,7 @@ func TestWorker_StartReturnsNilOnCancel(t *testing.T) {
 	ch := make(chan manager.CaptureRequest)
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).Build()
 	w := NewWorker(ch, c, nil, &captureguard.Guard{}, "", logr.Discard())
+	w.stepRoot = t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -135,6 +143,48 @@ func TestWorker_StartReturnsNilOnCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not return after context cancel")
 	}
+}
+
+func TestWorker_StartCleansStaleStepFolders(t *testing.T) {
+	root := t.TempDir()
+	stale := filepath.Join(root, stepDirPrefix+"crashed")
+	fresh := filepath.Join(root, stepDirPrefix+"live")
+	require.NoError(t, os.Mkdir(stale, 0o700))
+	require.NoError(t, os.Mkdir(fresh, 0o700))
+	old := time.Now().Add(-2 * staleStepAge)
+	require.NoError(t, os.Chtimes(stale, old, old))
+
+	w := NewWorker(make(chan manager.CaptureRequest), fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		nil, &captureguard.Guard{}, "", logr.Discard())
+	w.stepRoot = root
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, w.Start(ctx))
+
+	assert.NoDirExists(t, stale)
+	assert.DirExists(t, fresh)
+}
+
+func TestWorker_CleansStaleStepFoldersWhileRunning(t *testing.T) {
+	root := t.TempDir()
+	w := NewWorker(make(chan manager.CaptureRequest), fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		nil, &captureguard.Guard{}, "", logr.Discard())
+	w.stepRoot = root
+	w.cleanupEvery = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Start(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	stale := filepath.Join(root, stepDirPrefix+"crashed")
+	require.NoError(t, os.Mkdir(stale, 0o700))
+	old := time.Now().Add(-2 * staleStepAge)
+	require.NoError(t, os.Chtimes(stale, old, old))
+
+	assert.Eventually(t, func() bool {
+		_, err := os.Stat(stale)
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestWorker_Cooldown(t *testing.T) {
@@ -257,6 +307,23 @@ func TestWorker_LogsEachCollectorAndTotal(t *testing.T) {
 	assert.Equal(t, 1, counts[msgCollected], "a successful collect must log 'capture collected' once")
 }
 
+func TestWorker_GuardSkipLogNamesTheHolder(t *testing.T) {
+	counts, kvs := map[string]int{}, map[string][]any{}
+	guard := &captureguard.Guard{}
+	w := NewWorker(make(chan manager.CaptureRequest), bucketClient(t), nil, guard, "",
+		logr.New(&countingSink{counts: counts, kvs: kvs}))
+	w.collect, _ = stubCollect(0)
+	require.True(t, guard.TryAcquire("a previous NodeDiagnostic"))
+
+	w.handle(context.Background(), manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"})
+
+	require.Equal(t, 1, counts[msgSkipGuard])
+	kv := kvs[msgSkipGuard]
+	assert.Contains(t, kv, "heldBy")
+	assert.Contains(t, kv, "a previous NodeDiagnostic")
+	assert.Contains(t, kv, "heldFor")
+}
+
 func TestWorker_GuardHeldSkipsCollectionAndFreesCooldown(t *testing.T) {
 	counts := map[string]int{}
 	guard := &captureguard.Guard{}
@@ -267,7 +334,7 @@ func TestWorker_GuardHeldSkipsCollectionAndFreesCooldown(t *testing.T) {
 	w.collect = collectFn
 
 	// The NodeDiagnostic controller holds the guard.
-	require.True(t, guard.TryAcquire())
+	require.True(t, guard.TryAcquire("a previous NodeDiagnostic"))
 
 	req := manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"}
 	w.handle(context.Background(), req)
@@ -313,7 +380,7 @@ func TestWorker_GuardFreedAfterHandleReturns(t *testing.T) {
 			w.handle(context.Background(), manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"})
 
 			assert.Equal(t, 1, calls, "collect must be called exactly once")
-			assert.True(t, guard.TryAcquire(), "the guard must be free once handle returns")
+			assert.True(t, guard.TryAcquire("test"), "the guard must be free once handle returns")
 			guard.Release()
 		})
 	}
@@ -347,7 +414,7 @@ func TestWorker_GuardHeldUntilCollectReturns(t *testing.T) {
 		t.Fatal("handle did not return after the capture timeout")
 	}
 
-	assert.False(t, guard.TryAcquire(), "the guard must still be held while collection is outstanding")
+	assert.False(t, guard.TryAcquire("test"), "the guard must still be held while collection is outstanding")
 
 	close(release)
 	select {
@@ -357,7 +424,7 @@ func TestWorker_GuardHeldUntilCollectReturns(t *testing.T) {
 	}
 
 	assert.Eventually(t, func() bool {
-		return guard.TryAcquire()
+		return guard.TryAcquire("test")
 	}, 2*time.Second, 10*time.Millisecond, "the guard must be released once collection actually finishes")
 }
 
@@ -436,7 +503,7 @@ func TestWorker_CollectTimeoutReturns(t *testing.T) {
 		t.Fatal("stubbed collect never saw its context cancelled")
 	}
 	assert.Eventually(t, func() bool {
-		if guard.TryAcquire() {
+		if guard.TryAcquire("test") {
 			guard.Release()
 			return true
 		}
@@ -583,7 +650,7 @@ func TestWorker_GuardBusyDropIsNotRememberedAfterRestart(t *testing.T) {
 	guard := &captureguard.Guard{}
 	w := persistWorker(t, path, base, map[string]int{})
 	w.guard = guard
-	require.True(t, guard.TryAcquire())
+	require.True(t, guard.TryAcquire("test"))
 	handleCond(w, "NetworkingReady")
 
 	counts := map[string]int{}
@@ -604,7 +671,7 @@ func TestWorker_PanicInCollectIsRecoveredAndReleasesGuard(t *testing.T) {
 		panic("collect exploded")
 	}
 	w.handle(context.Background(), manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"})
-	assert.True(t, guard.TryAcquire(), "the guard must be free after a panic")
+	assert.True(t, guard.TryAcquire("test"), "the guard must be free after a panic")
 	guard.Release()
 	assert.Equal(t, 1, counts[msgFailed], "the panic must be logged as a failed capture")
 	assert.ErrorContains(t, errs[msgFailed], "collect exploded")
