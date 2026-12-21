@@ -213,7 +213,7 @@ func run() error {
 	// Shared with the NodeDiagnostic controller below so the two never
 	// collect logs at the same time.
 	guard := &captureguard.Guard{}
-	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(), runtimeContext, guard,
+	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(), runtimeContext, guard, hostname,
 		config.ToHostPath("/run/eks-node-monitoring-agent/auto-log-capture-cooldown.json"),
 		logger.WithName("auto-log-capture"))
 	if err := mgr.Add(crmanager.RunnableFunc(captureWorker.Start)); err != nil {
