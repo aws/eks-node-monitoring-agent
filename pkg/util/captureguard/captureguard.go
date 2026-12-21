@@ -19,42 +19,37 @@ import (
 //
 // A Guard is safe for concurrent use.
 type Guard struct {
-	running   atomic.Bool
-	startedAt atomic.Int64
+	// One pointer, so a reader never sees one holder's name with another's start time.
+	hold atomic.Pointer[Hold]
 }
 
-// TryAcquire reports whether this call claimed the guard. Only the winner
+// Hold describes who holds a Guard and since when.
+type Hold struct {
+	Holder string
+	Since  time.Time
+}
+
+// HeldFor is how long the hold has lasted so far.
+func (h Hold) HeldFor() time.Duration {
+	return time.Since(h.Since)
+}
+
+// TryAcquire reports whether holder claimed the guard. Only the winner
 // should proceed; it must call Release when done.
-func (g *Guard) TryAcquire() bool {
-	if !g.running.CompareAndSwap(false, true) {
-		return false
-	}
-	// stored only by the winner: if a refused caller stored it too, a
-	// concurrent read could see a stale or zero value and compute the held
-	// duration as zero.
-	g.startedAt.Store(time.Now().UnixNano())
-	return true
+func (g *Guard) TryAcquire(holder string) bool {
+	return g.hold.CompareAndSwap(nil, &Hold{Holder: holder, Since: time.Now()})
 }
 
 // Release frees the guard for the next TryAcquire.
 func (g *Guard) Release() {
-	// zeroed before running goes false: if the order were reversed, a
-	// TryAcquire winner could race in between the two stores, store its own
-	// fresh startedAt, and then have this call's zero-store clobber it. With
-	// startedAt cleared first, the only store that can make it non-zero again
-	// is the next winner's, so HeldFor never reports a stale value left over
-	// from the previous holder.
-	g.startedAt.Store(0)
-	g.running.Store(false)
+	g.hold.Store(nil)
 }
 
-// HeldFor reports how long the guard has been held, and false if the winner
-// has not yet stored its start time (the brief window right after TryAcquire
-// succeeds, or if the guard has never been acquired).
-func (g *Guard) HeldFor() (time.Duration, bool) {
-	startedAt := g.startedAt.Load()
-	if startedAt == 0 {
-		return 0, false
+// Current returns the current hold, and false if the guard is free.
+func (g *Guard) Current() (Hold, bool) {
+	h := g.hold.Load()
+	if h == nil {
+		return Hold{}, false
 	}
-	return time.Since(time.Unix(0, startedAt)), true
+	return *h, true
 }

@@ -204,28 +204,32 @@ const guardBusyRetryInterval = 30 * time.Second
 // guardBusyError is returned by collectLogsBounded when another log
 // collection holds the guard.
 type guardBusyError struct {
-	// held is how long the guard has been held. It is only meaningful if
-	// heldKnown. heldKnown is false while the holder is just starting or just
-	// finishing, when the guard has no start time to report.
-	held      time.Duration
-	heldKnown bool
+	// hold is nil when the guard was released after the refusal.
+	hold *captureguard.Hold
+}
+
+func (e *guardBusyError) collection() string {
+	if e.hold == nil {
+		return "another log collection"
+	}
+	return "log collection by " + e.hold.Holder
 }
 
 // shouldWait reports whether a refused NodeDiagnostic should be requeued. An
-// unknown hold time waits: the guard was just taken or is being released, so
-// the next retry sees a stored start time or a free guard. The capture timeout
-// stays the only bound on how long a known hold is waited out.
+// unknown hold means the guard was released after the refusal, so the next
+// retry may find it free. The capture timeout stays the only bound on how long a
+// known hold is waited out.
 func (e *guardBusyError) shouldWait(timeout time.Duration) bool {
-	return !e.heldKnown || e.held < timeout
+	return e.hold == nil || e.hold.HeldFor() < timeout
 }
 
 func (e *guardBusyError) Error() string {
-	if e.heldKnown {
+	if e.hold != nil {
 		return fmt.Sprintf(
-			"another log collection is already running (started %s ago); not starting another until it finishes",
-			e.held.Truncate(time.Second))
+			"%s is already running (started %s ago); not starting another until it finishes",
+			e.collection(), e.hold.HeldFor().Truncate(time.Second))
 	}
-	return "another log collection is already running; not starting another until it finishes"
+	return e.collection() + " is already running; not starting another until it finishes"
 }
 
 // captureTimeout returns the bound for one log collection.
@@ -273,14 +277,14 @@ func (c *nodeDiagnosticController) handleLogCapture(ctx context.Context, nodeDia
 	if errors.As(err, &busy) {
 		if busy.shouldWait(c.captureTimeout()) {
 			switch {
-			case retrying && busy.heldKnown:
-				log.V(1).Info("guard still held, requeueing", "heldFor", busy.held.Truncate(time.Second))
+			case retrying && busy.hold != nil:
+				log.V(1).Info("guard still held, requeueing", "heldFor", busy.hold.HeldFor().Truncate(time.Second))
 			case retrying:
-				log.V(1).Info("guard busy, hold time not known yet, waiting")
-			case busy.heldKnown:
-				log.Info("guard held by another log collection, waiting", "heldFor", busy.held.Truncate(time.Second))
+				log.V(1).Info("guard released after the refusal, requeueing")
+			case busy.hold != nil:
+				log.Info("guard held by another log collection, waiting", "heldBy", busy.hold.Holder, "heldFor", busy.hold.HeldFor().Truncate(time.Second))
 			default:
-				log.Info("guard busy, hold time not known yet, waiting")
+				log.Info("guard released after the refusal, waiting")
 			}
 			if !retrying {
 				c.waitingGeneration = generation
@@ -289,8 +293,8 @@ func (c *nodeDiagnosticController) handleLogCapture(ctx context.Context, nodeDia
 			return guardBusyRetryInterval, nil
 		}
 		c.clearWaiting()
-		message := fmt.Sprintf("log collection from a previous NodeDiagnostic has not returned after %s and is still blocked on host I/O; not starting another until it does",
-			busy.held.Truncate(time.Second))
+		message := fmt.Sprintf("%s has not returned after %s and is still blocked on host I/O; not starting another until it does",
+			busy.collection(), busy.hold.HeldFor().Truncate(time.Second))
 		log.Error(err, "guard held past the capture timeout")
 		captureStatus.State = v1alpha1.CaptureState{
 			Completed: &v1alpha1.CaptureStateCompleted{
@@ -739,9 +743,14 @@ const LogCaptureTimeout = 20 * time.Minute
 // directory rather than a fresh pair for every NodeDiagnostic.
 func (c *nodeDiagnosticController) collectLogsBounded(ctx context.Context, categories []v1alpha1.LogCategory) (io.Reader, int, error) {
 	timeout := c.captureTimeout()
-	if !c.guard.TryAcquire() {
-		held, ok := c.guard.HeldFor()
-		return nil, 0, &guardBusyError{held: held, heldKnown: ok}
+	// Every NodeDiagnostic on this node has the same name, so a name would not
+	// tell a refused NodeDiagnostic apart from the one holding the guard.
+	if !c.guard.TryAcquire("a previous NodeDiagnostic") {
+		busy := &guardBusyError{}
+		if hold, ok := c.guard.Current(); ok {
+			busy.hold = &hold
+		}
+		return nil, 0, busy
 	}
 
 	// not named "collect": that would shadow the log collector package.
