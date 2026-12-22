@@ -32,6 +32,14 @@ func fakeRoot(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
+	// unattended-upgrades is a directory on Ubuntu.
+	upgrades := filepath.Join(root, "var/log/unattended-upgrades")
+	if err := os.MkdirAll(upgrades, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upgrades, "unattended-upgrades.log"), []byte("upgrade\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, pod := range []string{awsNodePod, ebsCSIPod, podIdentityPod} {
 		dir := filepath.Join(root, "var/log/pods", pod)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -72,7 +80,7 @@ func TestCategoryCommonLogsContract(t *testing.T) {
 	}{
 		{
 			category: v1alpha1.LogCategoryBase,
-			present:  []string{"var_log/messages", "var_log/user-data.log"},
+			present:  []string{"var_log/messages", "var_log/user-data.log", "var_log/unattended-upgrades/unattended-upgrades.log"},
 			absent:   []string{"var_log/" + awsNodePod, "var_log/" + ebsCSIPod, "var_log/" + podIdentityPod},
 		},
 		{

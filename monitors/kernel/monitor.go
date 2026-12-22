@@ -351,15 +351,7 @@ func (k *KernelMonitor) handleEnvironment() error {
 }
 
 func (k *KernelMonitor) checkEnvironment(envBytes []byte, pid int) error {
-	// split by null character separator and discard empty entries.
-	// see: https://www.man7.org/linux/man-pages/man7/environ.7.html
-	var envs []string
-	for _, env := range strings.Split(string(envBytes), "\x00") {
-		if len(env) > 0 {
-			envs = append(envs, env)
-		}
-	}
-	if envCount := len(envs); envCount > 1000 {
+	if envCount := util.EnvironCount(envBytes); envCount > util.LargeEnvironmentThreshold {
 		return k.manager.Notify(context.TODO(),
 			reasons.LargeEnvironment.
 				Builder().

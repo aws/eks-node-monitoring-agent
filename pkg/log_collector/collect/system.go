@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/aws/eks-node-monitoring-agent/pkg/log_collector/system"
+	"github.com/aws/eks-node-monitoring-agent/pkg/util"
 )
 
 type System struct{}
@@ -27,7 +28,28 @@ func (s System) Collect(acc *Accessor) error {
 		networking(acc),
 		bottlerocket(acc),
 		reboots(acc),
+		largeEnvironments(acc),
 	)
+}
+
+func largeEnvironments(acc *Accessor) error {
+	environPaths, err := filepath.Glob(filepath.Join(acc.cfg.Root, "/proc/[0-9]*/environ"))
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	buf.WriteString("PID\tCount\n")
+	for _, environPath := range environPaths {
+		data, err := os.ReadFile(environPath)
+		if err != nil {
+			continue
+		}
+		if count := util.EnvironCount(data); count > util.LargeEnvironmentThreshold {
+			pid := filepath.Base(filepath.Dir(environPath))
+			buf.WriteString(fmt.Sprintf("%s\t%d\n", pid, count))
+		}
+	}
+	return acc.WriteOutput("system/large_environments.txt", buf.Bytes())
 }
 
 func top(acc *Accessor) error {
