@@ -32,8 +32,17 @@ const maxCaptureBytes = 5 << 30
 
 const skipReasonSizeCap = "size cap"
 
-// errUploadDenied cancels a capture, so handle can tell it from the timer.
-var errUploadDenied = errors.New("upload denied")
+// These cancel a capture once every later upload would fail too, so handle can
+// tell them from the timer.
+var (
+	errUploadDenied       = errors.New("upload denied")
+	errTriggerNotUploaded = errors.New("trigger upload failed")
+)
+
+func uploadsStopped(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, errUploadDenied) || errors.Is(cause, errTriggerNotUploaded)
+}
 
 // Worker collects logs for capture requests from the node exporter.
 type Worker struct {
@@ -276,6 +285,13 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 			// Every later step would be denied too, so stop collecting them.
 			cancelCap(errUploadDenied)
 			return err
+		case step.Name == triggerStepName:
+			// The SDK has already retried it, so a missing bucket, a bucket in
+			// another Region or missing credentials would fail every step.
+			w.log.Error(err, "trigger upload failed, stopping uploads",
+				"condition", req.Condition, "bucket", bucket, "key", key)
+			cancelCap(errTriggerNotUploaded)
+			return err
 		default:
 			w.log.Error(err, "failed to upload step", "condition", req.Condition, "step", step.Name, "key", key)
 			return err
@@ -311,12 +327,12 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 	var res collectResult
 	select {
 	case <-ctxCap.Done():
-		if !errors.Is(context.Cause(ctxCap), errUploadDenied) {
+		if !uploadsStopped(ctxCap) {
 			abandon()
 			return
 		}
-		// A denial cancels ctxCap while collect is still returning. Wait for
-		// it, still bounded by the timer, so the counts are read only after it.
+		// A failed upload cancels ctxCap while collect is still returning. Wait
+		// for it, still bounded by the timer, so the counts are read only after it.
 		select {
 		case <-timerCtx.Done():
 			abandon()
@@ -333,9 +349,9 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 			"condition", req.Condition, "reason", req.Reason, "minFreePercent", minFreePercent)
 		return
 	}
-	// A denial's cancel error is not a collect failure; it was logged in uploadStep.
-	stoppedByDenial := errors.Is(context.Cause(ctxCap), errUploadDenied) && errors.Is(res.err, context.Canceled)
-	if res.err != nil && !stoppedByDenial {
+	// This cancel error is not a collect failure; uploadStep logged the cause.
+	stoppedByUpload := uploadsStopped(ctxCap) && errors.Is(res.err, context.Canceled)
+	if res.err != nil && !stoppedByUpload {
 		w.log.Error(res.err, "failed to collect logs for capture",
 			"condition", req.Condition, "reason", req.Reason)
 		return

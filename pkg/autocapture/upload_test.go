@@ -104,6 +104,7 @@ func keySuffixes(keys []string) (out []string) {
 const (
 	msgStoppedEarly  = "capture stopped early"
 	msgDenied        = "upload denied, stopping uploads"
+	msgTriggerFailed = "trigger upload failed, stopping uploads"
 	msgUnavailable   = "upload unavailable"
 	msgStepSizeCap   = "step skipped: size cap"
 	msgStepUploadErr = "failed to upload step"
@@ -257,16 +258,17 @@ func TestWorker_UploadsEachStep(t *testing.T) {
 	all := []string{"capture-trigger.tar.gz", "Base.alpha.tar.gz", "Base.bravo.tar.gz"}
 
 	for _, tc := range []struct {
-		name         string
-		failOn       string
-		failWith     error
-		lowDiskAfter int // freeDisk calls that pass; 0 means never low
-		wantCalls    []string
-		wantRan      int // collectors that ran
-		wantUploaded int
-		wantFailed   int
-		wantDenied   int
-		wantEarly    []string
+		name              string
+		failOn            string
+		failWith          error
+		lowDiskAfter      int // freeDisk calls that pass; 0 means never low
+		wantCalls         []string
+		wantRan           int // collectors that ran
+		wantUploaded      int
+		wantFailed        int
+		wantDenied        int
+		wantTriggerFailed int
+		wantEarly         []string
 	}{
 		{
 			name:         "every step uploads",
@@ -284,8 +286,17 @@ func TestWorker_UploadsEachStep(t *testing.T) {
 			wantEarly:  []string{"Base/alpha: upload denied", "Base/bravo: upload denied"},
 		},
 		{
-			name:         "generic error loses only its step",
-			failOn:       "capture-trigger.tar.gz",
+			name:              "failed trigger upload stops the capture",
+			failOn:            "capture-trigger.tar.gz",
+			failWith:          errBoom,
+			wantCalls:         all[:1],
+			wantFailed:        1,
+			wantTriggerFailed: 1,
+			wantEarly:         []string{"Base/alpha: trigger upload failed", "Base/bravo: trigger upload failed"},
+		},
+		{
+			name:         "generic error on a collector loses only its step",
+			failOn:       "Base.alpha.tar.gz",
 			failWith:     errBoom,
 			wantCalls:    all,
 			wantRan:      2,
@@ -357,6 +368,11 @@ func TestWorker_UploadsEachStep(t *testing.T) {
 			for _, e := range deniedLogs {
 				assert.Equal(t, "my-bucket", e.kv["bucket"])
 				assert.NoError(t, e.err, "the error body must not be logged")
+			}
+			triggerLogs := findLogs(entries, msgTriggerFailed)
+			require.Len(t, triggerLogs, tc.wantTriggerFailed)
+			for _, e := range triggerLogs {
+				assert.ErrorIs(t, e.err, errBoom)
 			}
 
 			early := findLogs(entries, msgStoppedEarly)
