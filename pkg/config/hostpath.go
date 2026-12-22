@@ -40,6 +40,7 @@ var (
 	PodLogsDirPath     = ToHostPath("/var/log/pods/")
 	PCIDevicesPath     = ToHostPath("/proc/bus/pci/devices")
 	CRIEndpoint        = "unix://" + ToHostPath("/run/containerd/containerd.sock")
+	CRIOEndpoint       = "unix://" + ToHostPath("/run/crio/crio.sock")
 	IPAMDLogPath       = ToHostPath("/var/log/aws-routed-eni/ipamd.log")
 	NPALogPath         = ToHostPath("/var/log/aws-routed-eni/network-policy-agent.log")
 )

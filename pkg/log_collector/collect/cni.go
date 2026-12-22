@@ -22,6 +22,13 @@ func cniConfig(acc *Accessor) error {
 }
 
 func cniVariables(acc *Accessor) error {
+	if acc.cfg.hasAnyTag(TagCRIO) {
+		ids, err := acc.Output(crictl("ps", "--quiet", "--label", "io.kubernetes.container.name=aws-node")...)
+		if err != nil || len(strings.Fields(string(ids))) == 0 {
+			return nil
+		}
+		return acc.CommandOutput(crictl("inspect", strings.Fields(string(ids))[0]), "cni/cni-configuration-variables-crio.json", CommandOptionsNoStderr)
+	}
 	listOutput, err := acc.CombinedOutput("ctr", "--namespace", "k8s.io", "container", "list")
 	if err != nil {
 		return nil

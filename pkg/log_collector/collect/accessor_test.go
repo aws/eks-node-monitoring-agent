@@ -28,6 +28,7 @@ func TestLogCollectorAccessor(t *testing.T) {
 		&collect.Instance{},
 		&collect.Region{},
 		&collect.Containerd{},
+		&collect.CRIO{},
 		&collect.CNI{},
 		&collect.Kernel{},
 		&collect.Disk{},

@@ -16,6 +16,17 @@ The agent runs as a DaemonSet on each node and monitors for issues across severa
 
 For each category, the agent applies a dedicated `NodeCondition` to worker nodes (e.g., `KernelReady`, `NetworkingReady`, `StorageReady`, `AcceleratedHardwareReady`). These conditions integrate with Amazon EKS node auto repair to automatically remediate unhealthy nodes.
 
+### Container runtimes
+
+The agent supports nodes that run containerd or CRI-O, such as RHEL worker nodes. When `/run/crio/crio.sock` exists on the host, the agent adds the `crio` tag to its runtime context. On nodes with the tag:
+
+- `NodeDiagnostic` log collection writes the CRI-O journal, version, effective configuration, `/etc/crio` and `crictl` state to `crio/`, in place of `containerd/`.
+- The networking monitor's IPAMD/CRI IP check connects to CRI-O's socket.
+- The storage monitor leaves CRI-O's image storage (`/var/lib/containers/storage`) to kubelet's disk pressure, as it does for `/var/lib/containerd`.
+- The containerd deprecation check (`DeprecatedContainerdConfiguration`) does not run.
+
+The `ContainerRuntimeFailed` check matches both containerd's `OCI runtime create failed:` and CRI-O's `container create failed:` kubelet messages. The console diagnostics logger (`--console-diagnostics`) still assumes containerd.
+
 ## Project Layout
 
 ```

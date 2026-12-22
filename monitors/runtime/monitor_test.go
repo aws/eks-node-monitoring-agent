@@ -48,6 +48,8 @@ func TestRuntimeMonitor(t *testing.T) {
 		// kubelet logs
 		{"Failed to start containerd.", monitor.SeverityWarning},
 		{"OCI runtime create failed: unable to retrieve OCI runtime error", monitor.SeverityWarning},
+		// CRI-O reports create failures without the "OCI runtime" prefix.
+		{"rpc error: code = Unknown desc = container create failed: executable file `/does-not-exist` not found: No such file or directory", monitor.SeverityWarning},
 		{`"Pod still has one or more containers in the non-exited state and will not be removed from desired state" pod="default/a-pod"`, monitor.SeverityFatal},
 	} {
 		t.Run(testCase.log, func(t *testing.T) {

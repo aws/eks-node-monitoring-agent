@@ -361,6 +361,7 @@ func (m *StorageMonitor) checkIODelays(procBytes []byte) error {
 const (
 	kubeletRootDir    = "/var/lib/kubelet"
 	containerdRootDir = "/var/lib/containerd"
+	crioRootDir       = "/var/lib/containers/storage"
 
 	// kubelet's default nodefs hard eviction thresholds, applied to the
 	// partitions kubelet does not monitor.
@@ -404,8 +405,12 @@ func (m *StorageMonitor) handlePartitionUsage() error {
 		_, err := os.Lstat(path)
 		return !errors.Is(err, os.ErrNotExist)
 	}
+	runtimeRoot := containerdRootDir
+	if slices.Contains(config.GetRuntimeContext().Tags(), config.CRIO) {
+		runtimeRoot = crioRootDir
+	}
 	var merr error
-	for _, p := range selectPartitions(mounts, config.HostRoot(), exists) {
+	for _, p := range selectPartitions(mounts, config.HostRoot(), runtimeRoot, exists) {
 		merr = errors.Join(merr, m.checkPartition(p))
 	}
 	return merr
@@ -413,9 +418,9 @@ func (m *StorageMonitor) handlePartitionUsage() error {
 
 // selectPartitions returns the writable partitions holding the system paths,
 // one per device, in system path order. It skips the partitions holding the
-// kubelet root directory and the container runtime's, for which kubelet
-// reports disk pressure.
-func selectPartitions(mounts []*mountinfo.Info, hostRoot string, exists func(path string) bool) []partition {
+// kubelet root directory and the container runtime's root, runtimeRoot, for
+// which kubelet reports disk pressure.
+func selectPartitions(mounts []*mountinfo.Info, hostRoot, runtimeRoot string, exists func(path string) bool) []partition {
 	mountFor := func(path string) *mountinfo.Info {
 		path = filepath.Join(hostRoot, path)
 		if !exists(path) {
@@ -431,7 +436,7 @@ func selectPartitions(mounts []*mountinfo.Info, hostRoot string, exists func(pat
 		return found
 	}
 	monitored := map[deviceNumber]bool{}
-	for _, dir := range []string{kubeletRootDir, containerdRootDir} {
+	for _, dir := range []string{kubeletRootDir, runtimeRoot} {
 		if mount := mountFor(dir); mount != nil {
 			monitored[deviceNumber{mount.Major, mount.Minor}] = true
 		}
