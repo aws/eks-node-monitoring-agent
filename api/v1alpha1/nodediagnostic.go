@@ -64,8 +64,12 @@ type LogCapture struct {
 // it, and that object cannot also set logCapture or packetCapture. It is not
 // tied to a node: it applies cluster-wide.
 type AutoLogCapture struct {
-	// Bucket is the S3 bucket that receives capture bundles. It must be in
-	// the same Region as the nodes. Omit to turn automatic capture off.
+	// Bucket is the S3 bucket that receives capture bundles, under
+	// node-captures/<node>/<time>-<condition>/. It must be in the same Region
+	// as the nodes. The node role needs s3:PutObject and s3:AbortMultipartUpload
+	// on it. Add an AbortIncompleteMultipartUpload lifecycle rule: an agent
+	// stopped mid-upload leaves parts behind, and S3 bills for them. Omit to
+	// turn automatic capture off.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`
 	Bucket string `json:"bucket,omitempty"`
