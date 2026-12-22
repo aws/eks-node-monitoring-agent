@@ -216,9 +216,7 @@ func (e *guardBusyError) collection() string {
 }
 
 // shouldWait reports whether a refused NodeDiagnostic should be requeued. An
-// unknown hold means the guard was released after the refusal, so the next
-// retry may find it free. The capture timeout stays the only bound on how long a
-// known hold is waited out.
+// unknown hold was released after the refusal; the capture timeout bounds a known one.
 func (e *guardBusyError) shouldWait(timeout time.Duration) bool {
 	return e.hold == nil || e.hold.HeldFor() < timeout
 }
@@ -743,8 +741,7 @@ const LogCaptureTimeout = 20 * time.Minute
 // directory rather than a fresh pair for every NodeDiagnostic.
 func (c *nodeDiagnosticController) collectLogsBounded(ctx context.Context, categories []v1alpha1.LogCategory) (io.Reader, int, error) {
 	timeout := c.captureTimeout()
-	// Every NodeDiagnostic on this node has the same name, so a name would not
-	// tell a refused NodeDiagnostic apart from the one holding the guard.
+	// Not the node name: every NodeDiagnostic on this node has that name.
 	if !c.guard.TryAcquire("a previous NodeDiagnostic") {
 		busy := &guardBusyError{}
 		if hold, ok := c.guard.Current(); ok {

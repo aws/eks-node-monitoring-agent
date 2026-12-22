@@ -99,8 +99,7 @@ func run(ctx context.Context, timeout time.Duration, newCmd CommandFunc, combine
 // StderrTailSize is how much of a command's standard error Stream keeps.
 const StderrTailSize = 4096
 
-// tailBuffer keeps only the last StderrTailSize bytes written to it, so a
-// command that prints a lot of errors cannot grow the agent's memory.
+// tailBuffer keeps the last StderrTailSize bytes, so a noisy stderr cannot grow memory.
 type tailBuffer struct{ buf []byte }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
@@ -116,15 +115,9 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Stream is Output, or CombinedOutput when combined is set, except that the
-// command's standard output goes to stdout as it is produced instead of being
-// held in memory. In the combined case stderr goes to the same writer, so an
-// *os.File reaches the child directly. Otherwise only the last StderrTailSize
-// bytes of stderr are kept and returned. The tail is nil when the call returns
-// because of a timeout or cancellation, since the abandoned command may still
-// be writing to it.
-//
-// It is bounded like run, and abandons the command the same way.
+// Stream is Output (CombinedOutput when combined) writing stdout as it is produced,
+// bounded and abandoned like run. It returns the last StderrTailSize bytes of stderr,
+// or nil after a timeout or cancel, when the abandoned command may still write to it.
 func Stream(ctx context.Context, timeout time.Duration, newCmd CommandFunc, stdout io.Writer, combined bool) (stderrTail []byte, err error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

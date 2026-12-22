@@ -167,8 +167,7 @@ func (a *Accessor) newCommand(env []string, args []string) osext.CommandFunc {
 		if env != nil {
 			cmd.Env = env
 		}
-		// Its own process group, so a timeout also kills the children it left
-		// running, which would otherwise keep writing to its output file.
+		// Own process group, so a timeout also kills children still writing its output.
 		if cmd.SysProcAttr == nil {
 			cmd.SysProcAttr = &syscall.SysProcAttr{}
 		}
@@ -183,9 +182,7 @@ func (a *Accessor) newCommand(env []string, args []string) osext.CommandFunc {
 	}
 }
 
-// CommandOutput runs a command and writes its output to destination, streaming
-// it through a file rather than memory, and leaves destination as it was if the
-// command fails.
+// CommandOutput writes a command's output to destination, which a failed command leaves as it was.
 func (a *Accessor) CommandOutput(args []string, destination string, opts CommandOptions) error {
 	if len(args) == 0 {
 		return fmt.Errorf("no command given")
@@ -219,8 +216,7 @@ func (a *Accessor) CommandOutput(args []string, destination string, opts Command
 	return wrapped
 }
 
-// Renames onto destFile only on success, so a failed command never removes
-// what an earlier command wrote there.
+// Renames onto destFile only on success, keeping what an earlier command wrote there.
 func (a *Accessor) replaceCommandOutput(args []string, destFile string, opts CommandOptions) (tail []byte, cmdErr, err error) {
 	// At the top of the destination so a failed command creates no folder, and
 	// on the same filesystem as destFile so the rename stays within it.
@@ -253,8 +249,7 @@ func (a *Accessor) replaceCommandOutput(args []string, destFile string, opts Com
 	return nil, nil, nil
 }
 
-// Appends in place: staging a copy first would hold the output twice, in
-// memory when the destination is a tmpfs.
+// In place: a staged copy would hold the output twice, in memory on a tmpfs.
 func (a *Accessor) appendCommandOutput(args []string, destFile string, opts CommandOptions) (tail []byte, cmdErr, err error) {
 	f, err := os.OpenFile(destFile, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -292,8 +287,7 @@ func (a *Accessor) streamCommand(args []string, f *os.File, from int64, opts Com
 	return tail, err
 }
 
-// readTail returns the last osext.StderrTailSize bytes written to path after
-// offset from.
+// readTail returns the last osext.StderrTailSize bytes of path after offset from.
 func readTail(path string, from int64) []byte {
 	r, err := os.Open(path)
 	if err != nil {

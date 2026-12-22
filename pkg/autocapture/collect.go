@@ -40,23 +40,16 @@ func CategoriesFor(condition corev1.NodeConditionType) []v1alpha1.LogCategory {
 }
 
 const (
-	// A capture often fires because the disk is filling, and writing more could
-	// push the node into DiskPressure. The kubelet evicts pods at 10% free by
-	// default, so staying above that keeps a capture from getting the agent evicted.
-	// The check is on the filesystem that holds the step folders, which is the
-	// node disk, because that is the disk the kubelet evicts on (nodefs).
+	// Above the kubelet's default 10% eviction line, so a capture cannot cause
+	// DiskPressure. Checked on the step folders' disk, which is the kubelet's nodefs.
 	minFreePercent = 12
 
-	// stepRootRelPath is under /var/lib so the folders sit on the node disk. On
-	// Auto Mode the default temp dir is a tmpfs, which would put collected files
-	// in memory and make the free-space check measure memory.
+	// On the node disk: on Auto Mode the temp dir is a tmpfs, which is memory.
 	stepRootRelPath = "var/lib/eks-node-monitoring-agent/log-capture"
 
 	stepDirPrefix = "eks-log-collector-"
 
-	// staleStepAge is long enough that a rolling update never deletes the old
-	// pod's live folder, and short enough that a capture killed mid-run does not
-	// hold the disk for long.
+	// Long enough that a rolling update never deletes the old pod's live folder.
 	staleStepAge = 1 * time.Hour
 
 	logCaptureReportLog = "log-capture-errors.log"
@@ -68,8 +61,7 @@ var ErrLowDisk = errors.New("not enough free disk space to start a log capture")
 
 // Step is one finished collector. Dir is removed once the handler returns.
 type Step struct {
-	// Name is "<category>/<type>": the same collector type can appear in
-	// several categories.
+	// "<category>/<type>": one collector type can be in several categories.
 	Name     string
 	Dir      string
 	Failed   bool
@@ -87,8 +79,7 @@ type Skipped struct {
 	Reason string
 }
 
-// Summary describes a capture. Steps includes collectors whose folder
-// could not be created.
+// Summary describes a capture; Steps counts collectors whose folder could not be made.
 type Summary struct {
 	Steps        int
 	Failed       int
@@ -98,16 +89,13 @@ type Summary struct {
 	Bytes        int64
 }
 
-// collectDeps are the host-touching pieces, faked in tests.
 type collectDeps struct {
-	// stepRoot holds the per-step folders.
 	stepRoot   string
 	freeDisk   func(dir string) (free, total uint64, err error)
 	collectors func(categories ...v1alpha1.LogCategory) []collect.Collector
 }
 
-// CollectSteps runs the categories' collectors one at a time in a fixed order.
-// Each gets its own folder on the node disk, removed after handle, so only one output is on disk.
+// CollectSteps runs the collectors one at a time, each in its own folder that is removed after handle.
 func CollectSteps(ctx context.Context, runtimeContext *config.RuntimeContext, stepRoot string, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
 	return collectSteps(ctx, runtimeContext, categories, handle, collectDeps{
 		stepRoot:   stepRoot,
@@ -125,7 +113,6 @@ func collectSteps(ctx context.Context, runtimeContext *config.RuntimeContext, ca
 	}
 	queue := orderedCollectors(deps.collectors, categories)
 	for i, next := range queue {
-		// Stop instead of finishing a run no one will use.
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
@@ -170,7 +157,6 @@ func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.Run
 	defer os.RemoveAll(dir)
 
 	step := Step{Name: next.name, Dir: dir}
-	// One failed collector must not stop the loop: record it and keep going.
 	collectErr := recoverToError(logger, next.name, func() error {
 		return collectInto(ctx, runtimeContext, next.collector, dir)
 	})
@@ -192,7 +178,6 @@ func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.Run
 	summary.Files += step.Files
 	summary.Bytes += step.Bytes
 
-	// A handler failure loses only this step, so keep collecting.
 	handleErr := recoverToError(logger, next.name, func() error { return handle(ctx, step) })
 	if err := handleErr; err != nil {
 		logger.Error(err, "failed to handle collected step", "step", next.name)
@@ -200,7 +185,6 @@ func runStep(ctx context.Context, logger logr.Logger, runtimeContext *config.Run
 	}
 }
 
-// defaultStepRoot is where step folders go on the host disk.
 func defaultStepRoot() string {
 	return filepath.Join(config.HostRoot(), stepRootRelPath)
 }
@@ -217,7 +201,6 @@ func checkStepRoot(root string) error {
 	return os.Remove(probe)
 }
 
-// cleanStaleStepDirs removes step folders under root that are older than staleStepAge.
 func cleanStaleStepDirs(logger logr.Logger, root string, now time.Time) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -241,10 +224,8 @@ func cleanStaleStepDirs(logger logr.Logger, root string, now time.Time) {
 	}
 }
 
-// recoverToError turns a panic in fn into an error, so one broken collector or
-// handler fails its own step instead of exiting the agent. After a restart
-// every condition is reported healthy again, so the fault that started the
-// capture would be lost. The stack goes to the agent log only.
+// recoverToError fails just the step on a panic: an agent restart would report
+// every condition healthy again and lose the fault that started the capture.
 func recoverToError(logger logr.Logger, step string, fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -255,7 +236,6 @@ func recoverToError(logger logr.Logger, step string, fn func() error) (err error
 	return fn()
 }
 
-// collectInto runs one collector with its output written to dir.
 func collectInto(ctx context.Context, runtimeContext *config.RuntimeContext, collector collect.Collector, dir string) error {
 	// Fresh slice: appending to Tags() could write into the shared backing array.
 	tags := append([]string{}, runtimeContext.Tags()...)
@@ -276,8 +256,7 @@ type namedCollector struct {
 	collector collect.Collector
 }
 
-// orderedCollectors calls get per category because its order across several
-// categories is random.
+// orderedCollectors calls get per category because its order across categories is random.
 func orderedCollectors(get func(...v1alpha1.LogCategory) []collect.Collector, categories []v1alpha1.LogCategory) []namedCollector {
 	var queue []namedCollector
 	for _, category := range categories {
@@ -291,8 +270,7 @@ func orderedCollectors(get func(...v1alpha1.LogCategory) []collect.Collector, ca
 	return queue
 }
 
-// freeDiskBytes returns the space unprivileged writers can use under dir, and
-// the filesystem's total size, so the limit can be a share of the disk.
+// freeDiskBytes returns the space unprivileged writers can use and the filesystem size.
 func freeDiskBytes(dir string) (free, total uint64, err error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dir, &st); err != nil {
@@ -302,7 +280,6 @@ func freeDiskBytes(dir string) (free, total uint64, err error) {
 	return uint64(st.Bavail) * uint64(st.Bsize), uint64(st.Blocks) * uint64(st.Bsize), nil
 }
 
-// dirSize counts the regular files under dir and their total size.
 func dirSize(dir string) (files int, size int64, err error) {
 	err = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
 		if err != nil {

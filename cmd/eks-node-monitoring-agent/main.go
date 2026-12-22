@@ -210,8 +210,7 @@ func run() error {
 	// the worker drains it. The worker reads NodeDiagnostics through the
 	// manager's cached client.
 	captureCh := make(chan manager.CaptureRequest, 4)
-	// Shared with the NodeDiagnostic controller below so the two never
-	// collect logs at the same time.
+	// Shared with the NodeDiagnostic controller so the two never collect at once.
 	guard := &captureguard.Guard{}
 	captureWorker := autocapture.NewWorker(captureCh, mgr.GetClient(), runtimeContext, guard,
 		config.ToHostPath("/run/eks-node-monitoring-agent/auto-log-capture-cooldown.json"),

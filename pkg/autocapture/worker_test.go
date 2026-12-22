@@ -28,17 +28,14 @@ func countingLogger(counts map[string]int) logr.Logger {
 	return logr.New(&countingSink{counts: counts})
 }
 
-// countingLoggerWithErrors is countingLogger that also keeps each Error call's error.
 func countingLoggerWithErrors(counts map[string]int, errs map[string]error) logr.Logger {
 	return logr.New(&countingSink{counts: counts, errs: errs})
 }
 
 type countingSink struct {
 	counts map[string]int
-	// errs is optional; when set, Error also keeps the error for each message.
-	errs map[string]error
-	// kvs is optional; when set, Info also keeps the last key-values for each message.
-	kvs map[string][]any
+	errs   map[string]error
+	kvs    map[string][]any
 }
 
 func (s *countingSink) Init(logr.RuntimeInfo)          {}
@@ -70,10 +67,8 @@ const (
 	msgFailed    = "failed to collect logs for capture"
 )
 
-// collectFunc is the shape of Worker.collect.
 type collectFunc = func(context.Context, []v1alpha1.LogCategory, StepFunc) (Summary, error)
 
-// stubCollect fakes w.collect: it counts calls and reports nSteps steps.
 func stubCollect(nSteps int) (fn collectFunc, calls *int) {
 	n := 0
 	fn = func(ctx context.Context, _ []v1alpha1.LogCategory, handle StepFunc) (Summary, error) {
@@ -333,7 +328,6 @@ func TestWorker_GuardHeldSkipsCollectionAndFreesCooldown(t *testing.T) {
 	collectFn, calls := stubCollect(0)
 	w.collect = collectFn
 
-	// The NodeDiagnostic controller holds the guard.
 	require.True(t, guard.TryAcquire("a previous NodeDiagnostic"))
 
 	req := manager.CaptureRequest{Condition: "NetworkingReady", Reason: "Down"}
@@ -342,7 +336,6 @@ func TestWorker_GuardHeldSkipsCollectionAndFreesCooldown(t *testing.T) {
 	assert.Equal(t, 0, *calls, "collect must not run while the guard is held elsewhere")
 	assert.Equal(t, 1, counts[msgSkipGuard], "a guard conflict must log the skip message")
 
-	// The skipped request must not have consumed the cooldown.
 	guard.Release()
 	w.handle(context.Background(), req)
 	assert.Equal(t, 1, *calls, "a later request must be collected once the guard is free")
@@ -386,8 +379,7 @@ func TestWorker_GuardFreedAfterHandleReturns(t *testing.T) {
 	}
 }
 
-// The guard must stay held while the collect goroutine runs, even after handle
-// times out. The stub ignores ctx, so only the goroutine can explain a held guard.
+// The stub ignores ctx, so only the still-running goroutine can hold the guard.
 func TestWorker_GuardHeldUntilCollectReturns(t *testing.T) {
 	counts := map[string]int{}
 	guard := &captureguard.Guard{}
@@ -443,7 +435,6 @@ func TestWorker_CollectErrorIsLoggedNotFatal(t *testing.T) {
 	assert.ErrorIs(t, errs[msgFailed], wantErr, "the logged error must be the one collect returned")
 }
 
-// A low-disk capture is a skip, not a failure, and keeps the cooldown entry.
 func TestWorker_CollectLowDiskKeepsCooldown(t *testing.T) {
 	counts := map[string]int{}
 	errs := map[string]error{}
@@ -469,8 +460,6 @@ func TestWorker_CollectLowDiskKeepsCooldown(t *testing.T) {
 	assert.Equal(t, 1, counts[msgSkip], "the second request must hit the cooldown")
 }
 
-// handle must return at captureTimeout when collect is stuck, and collect must
-// see its context cancelled.
 func TestWorker_CollectTimeoutReturns(t *testing.T) {
 	counts := map[string]int{}
 	guard := &captureguard.Guard{}
@@ -660,8 +649,6 @@ func TestWorker_GuardBusyDropIsNotRememberedAfterRestart(t *testing.T) {
 	assert.Equal(t, 0, counts[msgSkip])
 }
 
-// Without a recover in the worker goroutine a panic would skip guard.Release
-// and end the agent.
 func TestWorker_PanicInCollectIsRecoveredAndReleasesGuard(t *testing.T) {
 	counts := map[string]int{}
 	errs := map[string]error{}

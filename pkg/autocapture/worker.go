@@ -20,7 +20,6 @@ import (
 // defaultCooldown keeps a flapping condition from uploading a bundle per flip.
 const defaultCooldown = 30 * time.Minute
 
-// defaultCaptureTimeout only bounds a stuck or very large capture.
 const defaultCaptureTimeout = 10 * time.Minute
 
 // Worker collects logs for capture requests from the node exporter.
@@ -29,8 +28,6 @@ type Worker struct {
 	client   client.Reader
 	log      logr.Logger
 
-	// guard is shared with the NodeDiagnostic controller so the two never
-	// collect at once on an already-unhealthy node.
 	guard *captureguard.Guard
 
 	// Guard once-only informational logs so repeated requests don't spam.
@@ -39,7 +36,6 @@ type Worker struct {
 	cooldown time.Duration
 	now      func() time.Time
 
-	// A field so tests can use a short timeout.
 	captureTimeout time.Duration
 	// cooldownFile is where lastCapture is saved. Empty means do not persist.
 	cooldownFile string
@@ -52,7 +48,6 @@ type Worker struct {
 	stepRoot     string
 	cleanupEvery time.Duration
 
-	// A field so tests can fake it.
 	collect func(ctx context.Context, categories []v1alpha1.LogCategory, handle StepFunc) (Summary, error)
 }
 
@@ -79,8 +74,7 @@ func NewWorker(requests <-chan manager.CaptureRequest, reader client.Reader, run
 	return w
 }
 
-// collectRecovered turns a panic anywhere in w.collect into an error. Without
-// it a panic skips guard.Release and takes the agent down.
+// collectRecovered turns a panic in w.collect into an error, so guard.Release still runs.
 func (w *Worker) collectRecovered(ctx context.Context, req manager.CaptureRequest, handle StepFunc) (summary Summary, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -109,8 +103,7 @@ func (w *Worker) persistCooldowns() {
 func (w *Worker) Start(ctx context.Context) error {
 	w.log.Info("starting auto log capture worker")
 	cleanStaleStepDirs(w.log, w.stepRoot, w.now())
-	// A capture killed by an OOM kill leaves a folder too young for the cleanup
-	// at the next start, and the next capture may never come.
+	// An OOM-killed capture leaves a folder too young for the startup cleanup.
 	cleanup := time.NewTicker(w.cleanupEvery)
 	defer cleanup.Stop()
 	for {
@@ -159,7 +152,6 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 		"condition", req.Condition, "reason", req.Reason,
 		"bucket", bucket)
 
-	// The NodeDiagnostic controller shares this guard, so their load never stacks.
 	if !w.guard.TryAcquire(fmt.Sprintf("automatic log capture (%s)", req.Condition)) {
 		kv := []any{"condition", req.Condition, "reason", req.Reason}
 		if hold, ok := w.guard.Current(); ok {
@@ -184,8 +176,6 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 	done := make(chan collectResult, 1)
 	go func() {
 		summary, err := w.collectRecovered(ctxCap, req, func(_ context.Context, step Step) error {
-			// Per-collector detail is for debugging; the end summary is what
-			// an operator needs.
 			w.log.V(3).Info("collector collected",
 				"condition", req.Condition, "reason", req.Reason, "step", step.Name,
 				"files", step.Files, "bytes", step.Bytes, "failed", step.Failed,
@@ -200,7 +190,6 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 
 	select {
 	case <-ctxCap.Done():
-		// Parent canceled means the agent is stopping; otherwise our timeout fired.
 		if ctx.Err() != nil {
 			w.log.Info("capture stopped",
 				"condition", req.Condition, "reason", req.Reason)
@@ -208,12 +197,10 @@ func (w *Worker) handle(ctx context.Context, req manager.CaptureRequest) {
 			w.log.Info("capture timed out, collector may be blocked on host I/O",
 				"condition", req.Condition, "reason", req.Reason)
 		}
-		// The collector stops at its next ctx check and cleans up its own folder.
 		return
 	case res := <-done:
 		if errors.Is(res.err, ErrLowDisk) {
-			// Keep the cooldown entry: a full disk won't clear soon,
-			// so a retry would only skip again.
+			// Keep the cooldown: a full disk won't clear soon.
 			w.log.Info("capture skipped: not enough free disk",
 				"condition", req.Condition, "reason", req.Reason, "minFreePercent", minFreePercent)
 			return

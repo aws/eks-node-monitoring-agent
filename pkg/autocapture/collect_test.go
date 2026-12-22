@@ -62,9 +62,7 @@ func fakeGet(byCategory map[v1alpha1.LogCategory][]collect.Collector) func(...v1
 	}
 }
 
-// testDeps fakes the host and returns the step root, an empty folder, so tests
-// can check that no step folder is left behind. TMPDIR points at another empty
-// folder so a step folder in the wrong place cannot go unnoticed.
+// TMPDIR gets its own empty folder so a step folder in the wrong place shows up.
 func testDeps(t *testing.T, byCategory map[v1alpha1.LogCategory][]collect.Collector) (collectDeps, string) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", t.TempDir())

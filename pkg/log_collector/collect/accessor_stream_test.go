@@ -97,8 +97,6 @@ func TestCommandOutput_FailureLeavesNoOutput(t *testing.T) {
 	})
 }
 
-// A command like journalctl -u containerd can print a very long log. The
-// output must go to the file, not through the agent's memory.
 func TestCommandOutput_DoesNotBufferOutput(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs head -c /dev/zero on linux")
