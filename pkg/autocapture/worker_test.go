@@ -325,7 +325,7 @@ func TestWorker_LogsEachCollectorAndTotal(t *testing.T) {
 func TestWorker_GuardSkipLogNamesTheHolder(t *testing.T) {
 	counts, kvs := map[string]int{}, map[string][]any{}
 	guard := &captureguard.Guard{}
-	w := NewWorker(make(chan manager.CaptureRequest), bucketClient(t), nil, guard, "node-1", "",
+	w := newTestWorker(make(chan manager.CaptureRequest), bucketClient(t), nil, guard, "node-1", &fakeUploader{},
 		logr.New(&countingSink{counts: counts, kvs: kvs}))
 	w.collect, _ = stubCollect(0)
 	require.True(t, guard.TryAcquire("a previous NodeDiagnostic"))
