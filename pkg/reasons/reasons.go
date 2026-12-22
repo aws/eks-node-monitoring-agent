@@ -259,6 +259,10 @@ var (
 		template:        "EFARailCountMismatch",
 		defaultSeverity: "Warning",
 	}
+	EFARailHighRetransmission = ReasonMeta{
+		template:        "EFARailHighRetransmission",
+		defaultSeverity: "Warning",
+	}
 	ENADriverReset = ReasonMeta{
 		template:        "ENADriverReset",
 		defaultSeverity: "Warning",
@@ -457,6 +461,7 @@ var byName = map[string]ReasonMeta{
 	"EFADriverNotLoaded":                   EFADriverNotLoaded,
 	"EFAErrorMetric":                       EFAErrorMetric,
 	"EFARailCountMismatch":                 EFARailCountMismatch,
+	"EFARailHighRetransmission":            EFARailHighRetransmission,
 	"ENADriverReset":                       ENADriverReset,
 	"IPAMDInconsistentState":               IPAMDInconsistentState,
 	"IPAMDNoIPs":                           IPAMDNoIPs,

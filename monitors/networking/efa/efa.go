@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -245,6 +246,102 @@ func readPortState(path string) string {
 	}
 	_, name, _ := strings.Cut(string(data), ":")
 	return strings.TrimSpace(name)
+}
+
+// EFARail is the transmit and retransmit counters of one EFA rail: one port
+// of an EFA device. The counters only increase while the driver is loaded.
+type EFARail struct {
+	// Name identifies the rail as "<device>:<port>", for example "rdmap16s27:1".
+	Name string
+	// TxPkts is tx_pkts: the packets the rail has sent.
+	TxPkts uint64
+	// RetransPkts is retrans_pkts: the packets the rail has sent again because
+	// they were not acknowledged.
+	RetransPkts uint64
+	// RetransTimeoutEvents is retrans_timeout_events: the times a
+	// retransmission was triggered by a timeout.
+	RetransTimeoutEvents uint64
+}
+
+// EFARailSkip is a rail, or a device when its ids can't be read, that
+// EFARailCounters left out because a file it needs couldn't be read.
+type EFARailSkip struct {
+	// Name is "<device>:<port>" for a rail, or "<device>" for a device.
+	Name string
+	// Err says which file couldn't be read, and why.
+	Err error
+}
+
+// EFARailCounters returns the counters of each EFA rail whose port is ACTIVE
+// and LinkUp, and the rails and devices it left out because their counters or
+// ids couldn't be read. Inactive ports and non-EFA devices are left out
+// without being returned as skipped.
+func EFARailCounters() ([]EFARail, []EFARailSkip, error) {
+	entries, err := os.ReadDir(config.ToHostPath(infinibandSysfsPath))
+	if err != nil {
+		// nodes without any rdma devices do not have the infiniband class.
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	var rails []EFARail
+	var skipped []EFARailSkip
+	for _, entry := range entries {
+		// NOTE: entries are symlinks into the pci device tree, so we don't
+		// filter on entry.IsDir().
+		vendorId, deviceId, err := readInfinibandDeviceInfo(entry.Name())
+		if err != nil {
+			skipped = append(skipped, EFARailSkip{Name: entry.Name(), Err: fmt.Errorf("failed to read the device's vendor and device ids: %w", err)})
+			continue
+		}
+		if vendorId != EFA_VENDOR_ID || !strings.HasPrefix(deviceId, EFA_DEVICE_ID_PREFIX) {
+			continue
+		}
+		portDirs, err := filepath.Glob(config.ToHostPath(filepath.Join(infinibandSysfsPath, entry.Name(), "ports", "*")))
+		if err != nil {
+			skipped = append(skipped, EFARailSkip{Name: entry.Name(), Err: fmt.Errorf("failed to list the device's ports: %w", err)})
+			continue
+		}
+		for _, portDir := range portDirs {
+			if readPortState(filepath.Join(portDir, "state")) != "ACTIVE" || readPortState(filepath.Join(portDir, "phys_state")) != "LinkUp" {
+				continue
+			}
+			name := entry.Name() + ":" + filepath.Base(portDir)
+			counters := filepath.Join(portDir, "hw_counters")
+			rail := EFARail{Name: name}
+			var readErr error
+			for _, counter := range []struct {
+				name  string
+				value *uint64
+			}{{"tx_pkts", &rail.TxPkts}, {"retrans_pkts", &rail.RetransPkts}, {"retrans_timeout_events", &rail.RetransTimeoutEvents}} {
+				if *counter.value, err = readUintCounter(counters, counter.name); err != nil {
+					readErr = err
+					break
+				}
+			}
+			if readErr != nil {
+				skipped = append(skipped, EFARailSkip{Name: name, Err: readErr})
+				continue
+			}
+			rails = append(rails, rail)
+		}
+	}
+	return rails, skipped, nil
+}
+
+// readUintCounter reads a counter file, returning an error that names the
+// counter if it is missing or not a number.
+func readUintCounter(dir, name string) (uint64, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return 0, fmt.Errorf("failed to read %s: %w", name, err)
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse %s: %w", name, err)
+	}
+	return value, nil
 }
 
 // EFAPCIDevices summarizes the EFA PCI devices on the node.
