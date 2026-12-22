@@ -99,6 +99,18 @@ type NetworkingMonitor struct {
 	// efaRailCountDegradedChecks counts consecutive checks that found fewer
 	// available EFA devices than attached ones.
 	efaRailCountDegradedChecks int
+	// efaRailSamples is each EFA rail's counters at the last check, keyed by
+	// rail name.
+	efaRailSamples map[string]efa.EFARail
+	// efaRailOutlierChecks counts, per rail, consecutive checks that found the
+	// rail retransmitting far more than the other rails.
+	efaRailOutlierChecks map[string]int
+	// efaRailRetransNotified rate-limits the EFARailHighRetransmission
+	// Warning, keyed by the rails it names.
+	efaRailRetransNotified *renotify.Tracker[string]
+	// efaRailSkipLogged records the rails and devices whose skipping has been
+	// logged, so each is logged once.
+	efaRailSkipLogged map[string]bool
 
 	// ipRulesRecheckDelay and getIPState are overridable for tests.
 	ipRulesRecheckDelay time.Duration
@@ -192,11 +204,14 @@ func (m *NetworkingMonitor) isInterfaceExcluded(name string) bool {
 
 func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 	m := &NetworkingMonitor{
-		exec:                 osext.NewExec(config.HostRoot()),
-		runtimeContext:       config.GetRuntimeContext(),
-		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
-		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
-		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
+		exec:                   osext.NewExec(config.HostRoot()),
+		runtimeContext:         config.GetRuntimeContext(),
+		efaDriverNotified:      renotify.New[int](efaReNotifyInterval),
+		efaRailCountNotified:   renotify.New[efaRailCount](efaReNotifyInterval),
+		efaRailOutlierChecks:   make(map[string]int),
+		efaRailSkipLogged:      make(map[string]bool),
+		efaRailRetransNotified: renotify.New[string](efaReNotifyInterval),
+		ipRulesRecheckDelay:    defaultIPRulesRecheckDelay,
 	}
 	m.getIPState = m.readIPState
 
@@ -291,6 +306,7 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		util.NewChannelHandler(func(time.Time) error { return m.handleIPAMD() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(time.Time) error { return m.handleMACAddressPolicy() }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 		util.NewChannelHandler(func(now time.Time) error { return m.handleEFADevices(ctx, now) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
+		util.NewChannelHandler(func(now time.Time) error { return m.handleEFARailRetransmissions(ctx, now) }, util.TimeTickWithJitterContext(ctx, 5*time.Minute)),
 	} {
 		go handler.Start(ctx)
 	}

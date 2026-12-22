@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
@@ -178,4 +179,79 @@ func TestUtils(t *testing.T) {
 	assert.Equal(t, -1, globIndex("", 0))
 	assert.Equal(t, 0, globIndex("*", 0))
 	assert.Equal(t, 2, globIndex("*/foo/*", 1))
+}
+
+func TestEFARailCounters(t *testing.T) {
+	// setupRail lays out an EFA rail with the given port state and counters;
+	// a negative counter is left out.
+	setupRail := func(t *testing.T, device string, port int, vendorId, state, physState string, tx, retrans, timeouts int) {
+		SetupDevice(t, device, port, vendorId, EFA_DEVICE_ID)
+		SetupPortState(t, device, port, state, physState)
+		for name, value := range map[string]int{"tx_pkts": tx, "retrans_pkts": retrans, "retrans_timeout_events": timeouts} {
+			if value >= 0 {
+				SetupDeviceCounter(t, device, port, name, value)
+			}
+		}
+	}
+
+	t.Run("NoInfinibandDevices", func(t *testing.T) {
+		SetupRoot(t)
+		rails, skipped, err := EFARailCounters()
+		assert.NoError(t, err)
+		assert.Empty(t, rails)
+		assert.Empty(t, skipped)
+	})
+
+	t.Run("ReadsActiveEFARails", func(t *testing.T) {
+		SetupRoot(t)
+		setupRail(t, "rdmap16s27", 1, EFA_VENDOR_ID, "4: ACTIVE", "5: LinkUp", 2000000, 400, 12)
+		setupRail(t, "rdmap17s27", 1, EFA_VENDOR_ID, "4: ACTIVE", "5: LinkUp", 1000, 0, 0)
+		rails, skipped, err := EFARailCounters()
+		assert.NoError(t, err)
+		assert.Empty(t, skipped)
+		assert.ElementsMatch(t, []EFARail{
+			{Name: "rdmap16s27:1", TxPkts: 2000000, RetransPkts: 400, RetransTimeoutEvents: 12},
+			{Name: "rdmap17s27:1", TxPkts: 1000},
+		}, rails)
+	})
+
+	t.Run("SkipsInactivePortsAndNonEFADevicesSilently", func(t *testing.T) {
+		SetupRoot(t)
+		setupRail(t, "rdmap16s27", 1, EFA_VENDOR_ID, "1: DOWN", "3: Disabled", 2000000, 400, 12)
+		setupRail(t, "mlx5_0", 1, "0x15b3", "4: ACTIVE", "5: LinkUp", 2000000, 400, 12)
+		rails, skipped, err := EFARailCounters()
+		assert.NoError(t, err)
+		assert.Empty(t, rails)
+		assert.Empty(t, skipped, "an inactive port or a non-EFA device is not a read failure")
+	})
+
+	t.Run("ReturnsRailsWhoseCountersCantBeRead", func(t *testing.T) {
+		SetupRoot(t)
+		setupRail(t, "rdmap16s27", 1, EFA_VENDOR_ID, "4: ACTIVE", "5: LinkUp", 2000000, -1, 12)
+		setupRail(t, "rdmap17s27", 1, EFA_VENDOR_ID, "4: ACTIVE", "5: LinkUp", 2000000, 400, 12)
+		SetupDeviceCounter(t, "rdmap17s27", 1, "retrans_pkts", 0)
+		counter := filepath.Join(config.HostRoot(), "/sys/class/infiniband/rdmap17s27/ports/1/hw_counters/retrans_timeout_events")
+		require.NoError(t, os.WriteFile(counter, []byte("garbage\n"), 0644))
+		rails, skipped, err := EFARailCounters()
+		assert.NoError(t, err)
+		assert.Empty(t, rails)
+		require.Len(t, skipped, 2)
+		got := map[string]string{}
+		for _, skip := range skipped {
+			got[skip.Name] = skip.Err.Error()
+		}
+		assert.Contains(t, got["rdmap16s27:1"], "failed to read retrans_pkts")
+		assert.Contains(t, got["rdmap17s27:1"], "failed to parse retrans_timeout_events")
+	})
+
+	t.Run("ReturnsDevicesWhoseIdsCantBeRead", func(t *testing.T) {
+		SetupRoot(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(config.HostRoot(), "/sys/class/infiniband/rdmap16s27/ports/1"), 0755))
+		rails, skipped, err := EFARailCounters()
+		assert.NoError(t, err)
+		assert.Empty(t, rails)
+		require.Len(t, skipped, 1)
+		assert.Equal(t, "rdmap16s27", skipped[0].Name)
+		assert.Contains(t, skipped[0].Err.Error(), "failed to read the device's vendor and device ids")
+	})
 }
