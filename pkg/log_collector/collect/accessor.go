@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -165,45 +167,144 @@ func (a *Accessor) newCommand(env []string, args []string) osext.CommandFunc {
 		if env != nil {
 			cmd.Env = env
 		}
+		// Own process group, so a timeout also kills children still writing its output.
+		if cmd.SysProcAttr == nil {
+			cmd.SysProcAttr = &syscall.SysProcAttr{}
+		}
+		cmd.SysProcAttr.Setpgid = true
+		cmd.Cancel = func() error {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+			return os.ErrProcessDone
+		}
 		return cmd
 	}
 }
 
+// CommandOutput writes a command's output to destination, which a failed command leaves as it was.
 func (a *Accessor) CommandOutput(args []string, destination string, opts CommandOptions) error {
-	var (
-		output []byte
-		err    error
-	)
-	if opts.is(CommandOptionsNoStderr) {
-		output, err = a.Output(args...)
-	} else {
-		output, err = a.CombinedOutput(args...)
+	if len(args) == 0 {
+		return fmt.Errorf("no command given")
 	}
+	destFile, err := a.destPath(destination)
 	if err != nil {
-		if opts.is(CommandOptionsIgnoreFailure) {
-			a.logger.Info("ignoring command failure", "args", args, "output", string(output), "error", err)
-			return nil
-		}
-		// the command's own output is detail rather than part of the error chain,
-		// while err itself is wrapped, so that a caller can still tell a timeout
-		// apart from a command that ran and failed.
-		var details []string
-		if len(output) > 0 {
-			details = append(details, strings.TrimSpace(string(output)))
-		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			details = append(details, strings.TrimSpace(string(exitErr.Stderr)))
-		}
-		wrapped := fmt.Errorf("executing command %q: %w", strings.Join(args, " "), err)
-		if len(details) > 0 {
-			wrapped = fmt.Errorf("%w: %s", wrapped, strings.Join(details, ": "))
-		}
-		return wrapped
+		return fmt.Errorf("constructing destination file, %w", err)
 	}
-	if opts.is(CommandOptionsAppend) {
-		return a.appendOutput(destination, output)
+	var tail []byte
+	var cmdErr error
+	// Appending to a file that does not exist yet is the same as replacing it.
+	if _, statErr := os.Stat(destFile); statErr == nil && opts.is(CommandOptionsAppend) {
+		tail, cmdErr, err = a.appendCommandOutput(args, destFile, opts)
+	} else {
+		tail, cmdErr, err = a.replaceCommandOutput(args, destFile, opts)
 	}
-	return a.WriteOutput(destination, output)
+	if err != nil || cmdErr == nil {
+		return err
+	}
+	if opts.is(CommandOptionsIgnoreFailure) {
+		a.logger.Info("ignoring command failure", "args", args, "output", string(tail), "error", cmdErr)
+		return nil
+	}
+	// the command's own output is detail rather than part of the error chain,
+	// while err itself is wrapped, so that a caller can still tell a timeout
+	// apart from a command that ran and failed.
+	wrapped := fmt.Errorf("executing command %q: %w", strings.Join(args, " "), cmdErr)
+	if details := strings.TrimSpace(string(tail)); details != "" {
+		wrapped = fmt.Errorf("%w: %s", wrapped, details)
+	}
+	return wrapped
+}
+
+// Renames onto destFile only on success, keeping what an earlier command wrote there.
+func (a *Accessor) replaceCommandOutput(args []string, destFile string, opts CommandOptions) (tail []byte, cmdErr, err error) {
+	// At the top of the destination so a failed command creates no folder, and
+	// on the same filesystem as destFile so the rename stays within it.
+	tmp, err := os.CreateTemp(a.cfg.Destination, "."+filepath.Base(destFile)+".*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating a temp file for %q, %w", destFile, err)
+	}
+	// CreateTemp uses 0600; collected files have always been 0644.
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return nil, nil, fmt.Errorf("setting the mode of %q, %w", tmp.Name(), err)
+	}
+	if tail, cmdErr := a.streamCommand(args, tmp, 0, opts); cmdErr != nil {
+		if err := os.Remove(tmp.Name()); err != nil {
+			a.logger.Error(err, "failed to remove the output of a failed command", "file", tmp.Name())
+		}
+		return tail, cmdErr, nil
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Close(); err != nil {
+		return nil, nil, fmt.Errorf("closing %q, %w", tmp.Name(), err)
+	}
+	if err := os.MkdirAll(filepath.Dir(destFile), 0o755); err != nil {
+		return nil, nil, fmt.Errorf("ensuring parent exists, %w", err)
+	}
+	if err := os.Rename(tmp.Name(), destFile); err != nil {
+		return nil, nil, fmt.Errorf("renaming %q to %q, %w", tmp.Name(), destFile, err)
+	}
+	return nil, nil, nil
+}
+
+// In place: a staged copy would hold the output twice, in memory on a tmpfs.
+func (a *Accessor) appendCommandOutput(args []string, destFile string, opts CommandOptions) (tail []byte, cmdErr, err error) {
+	f, err := os.OpenFile(destFile, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening %q, %w", destFile, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, fmt.Errorf("reading the size of %q, %w", destFile, err)
+	}
+	tail, cmdErr = a.streamCommand(args, f, info.Size(), opts)
+	if cmdErr == nil {
+		return nil, nil, f.Close()
+	}
+	if err := os.Truncate(destFile, info.Size()); err != nil {
+		a.logger.Error(err, "failed to remove the output of a failed command", "file", destFile)
+	}
+	return tail, cmdErr, nil
+}
+
+func (a *Accessor) streamCommand(args []string, f *os.File, from int64, opts CommandOptions) ([]byte, error) {
+	combined := !opts.is(CommandOptionsNoStderr)
+	tail, err := osext.Stream(a.ctx, a.cfg.CommandTimeout, a.newCommand(nil, args), f, combined)
+	if err == nil {
+		return nil, nil
+	}
+	if combined {
+		tail = readTail(f.Name(), from)
+	}
+	// An abandoned command may still be starting up with this file, so closing
+	// it here would race with that. The finalizer closes it once it is unused.
+	if !errors.Is(err, osext.ErrTimeout) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		f.Close()
+	}
+	return tail, err
+}
+
+// readTail returns the last osext.StderrTailSize bytes of path after offset from.
+func readTail(path string, from int64) []byte {
+	r, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	info, err := r.Stat()
+	if err != nil {
+		return nil
+	}
+	start := max(info.Size()-osext.StderrTailSize, from)
+	if start >= info.Size() {
+		return nil
+	}
+	buf := make([]byte, info.Size()-start)
+	n, _ := r.ReadAt(buf, start)
+	return buf[:n]
 }
 
 // CopyFile copies a host file into the capture directory, bounded by the
@@ -244,10 +345,18 @@ func (a *Accessor) CopyDir(src string, dst string) error {
 	return copyRecursive(a.ctx, src, dstDirName)
 }
 
-func (a *Accessor) constructDestFile(filename string) (string, error) {
+func (a *Accessor) destPath(filename string) (string, error) {
 	destFile := filepath.Join(a.cfg.Destination, filename)
 	if !strings.HasPrefix(destFile, a.cfg.Destination) {
 		return "", fmt.Errorf("invalid relative filename, %q", filename)
+	}
+	return destFile, nil
+}
+
+func (a *Accessor) constructDestFile(filename string) (string, error) {
+	destFile, err := a.destPath(filename)
+	if err != nil {
+		return "", err
 	}
 	if err := file.EnsureParentExists(destFile, 0o755); err != nil {
 		return "", fmt.Errorf("ensuring parent exists, %w", err)

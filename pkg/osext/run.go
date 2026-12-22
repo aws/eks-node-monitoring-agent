@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"time"
@@ -92,6 +93,66 @@ func run(ctx context.Context, timeout time.Duration, newCmd CommandFunc, combine
 			return nil, exited, fmt.Errorf("running %q: %w", commandName(cmd), err)
 		}
 		return nil, exited, fmt.Errorf("running %q: %w after %s", commandName(cmd), ErrTimeout, timeout)
+	}
+}
+
+// StderrTailSize is how much of a command's standard error Stream keeps.
+const StderrTailSize = 4096
+
+// tailBuffer keeps the last StderrTailSize bytes, so a noisy stderr cannot grow memory.
+type tailBuffer struct{ buf []byte }
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= StderrTailSize {
+		t.buf = append(t.buf[:0], p[len(p)-StderrTailSize:]...)
+		return n, nil
+	}
+	if over := len(t.buf) + len(p) - StderrTailSize; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// Stream is Output (CombinedOutput when combined) writing stdout as it is produced,
+// bounded and abandoned like run. It returns the last StderrTailSize bytes of stderr,
+// or nil after a timeout or cancel, when the abandoned command may still write to it.
+func Stream(ctx context.Context, timeout time.Duration, newCmd CommandFunc, stdout io.Writer, combined bool) (stderrTail []byte, err error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := newCmd(runCtx)
+	cmd.WaitDelay = waitDelay
+	cmd.Stdout = stdout
+	var tail *tailBuffer
+	if combined {
+		cmd.Stderr = stdout
+	} else {
+		tail = &tailBuffer{}
+		cmd.Stderr = tail
+	}
+	type result struct {
+		tail []byte
+		err  error
+	}
+	// Buffered so the goroutine can always publish its result and exit.
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		r.err = cmd.Run()
+		if tail != nil {
+			r.tail = tail.buf
+		}
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r.tail, r.err
+	case <-runCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("running %q: %w", commandName(cmd), err)
+		}
+		return nil, fmt.Errorf("running %q: %w after %s", commandName(cmd), ErrTimeout, timeout)
 	}
 }
 
