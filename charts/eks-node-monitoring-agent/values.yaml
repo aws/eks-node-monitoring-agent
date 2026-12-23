@@ -125,7 +125,8 @@ nodeAgent:
       # -- Defaults to apply across all configured targets where the corresponding field is omitted.
       # onceSeen: a target is not included in the report until it has been observed at least once.
       expected: onceSeen
-    # -- Node-local agents to scrape and the metrics to send from each.
+    # -- Node-local agents to scrape and the metrics to send from each. A target without an endpoint is the
+    # node-monitoring-agent itself, whose metrics are read in process.
     targets:
       - component: ipamd
         endpoint:
@@ -135,6 +136,11 @@ nodeAgent:
           requireMetric: awscni_build_info
         metrics:
           - { name: awscni_assigned_ip_addresses, type: gauge, unit: "1" }
+          - { name: eks_insight }
+      - component: node-monitoring-agent
+        metrics:
+          - { name: fatal_condition_gauge, type: gauge, unit: "1", labels: [type] }
+          - { name: problem_condition_count, type: counter, unit: "1", labels: [severity, reason] }
           - { name: eks_insight }
   # -- Pod annotations applied to the eks-node-monitoring-agent
   podAnnotations: {}

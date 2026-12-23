@@ -24,11 +24,14 @@ type Result struct {
 	Advance func()
 }
 
-// Reasons a scrape fails, sent as eks_not_reporting reasons.
+// Reasons a scrape fails. All but ReasonRegistryGatherError are also sent as
+// eks_not_reporting reasons: NMA never reports itself as not reporting.
 const (
 	ReasonConnectionRefused = "ConnectionRefused"
 	ReasonTimeout           = "Timeout"
 	ReasonResponseTooLarge  = "ResponseTooLarge"
 	ReasonParseError        = "ParseError"
 	ReasonIdentityMismatch  = "IdentityMismatch"
+	// ReasonRegistryGatherError is a failure to read NMA's own registry in process.
+	ReasonRegistryGatherError = "RegistryGatherError"
 )

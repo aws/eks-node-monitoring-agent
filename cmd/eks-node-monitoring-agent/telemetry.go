@@ -19,7 +19,7 @@ func runTelemetry(ctx context.Context, logger logr.Logger, cfg *telemetryconfig.
 	if err != nil {
 		return
 	}
-	collectors, scrapeWait := telemetry.BuildCollectors(cfg, logger)
+	collectors, scrapeWait := telemetry.BuildCollectors(cfg, logger, metrics.Registry)
 
 	logger.Info("starting node telemetry", "interval", cfg.ReportInterval(), "collectors", len(collectors), "attributes", attrs)
 	_ = telemetry.NewManager(telemetry.ManagerConfig{

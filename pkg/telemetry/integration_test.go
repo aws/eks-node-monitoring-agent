@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -104,9 +105,16 @@ targets:
     identity: { requireMetric: awscni_build_info }
     metrics:
       - { name: awscni_aws_api_error_count, type: counter, unit: "1", labels: [api] }
+  - component: node-monitoring-agent
+    metrics:
+      - { name: nma_test_checks_total, type: counter, unit: "1" }
 `, host, port)), cfg))
-	collectors, wait := BuildCollectors(cfg, logr.Discard())
-	require.Len(t, collectors, 1)
+	// NMA's own metrics, read in process rather than over HTTP
+	registry := prometheus.NewRegistry()
+	checks := prometheus.NewCounter(prometheus.CounterOpts{Name: "nma_test_checks_total"})
+	registry.MustRegister(checks)
+	collectors, wait := BuildCollectors(cfg, logr.Discard(), registry)
+	require.Len(t, collectors, 2)
 
 	m := NewManager(ManagerConfig{
 		Node:       nodetelemetry.NodeAttrs{NodeName: "n"},
@@ -121,20 +129,24 @@ targets:
 		down         bool
 		delta        float64
 		notReporting string
+		// nmaDelta is the in-process counter's delta: it goes up by one every
+		// step, and its baseline advances with the same reports as ipamd's
+		nmaDelta float64
 	}
 	steps := []want{
 		{value: 10},
-		{value: 12, delta: 2},
-		{value: 15, delta: 3},
-		{value: 16, delta: 4},
-		{value: 20, delta: 4},
-		{value: 21, delta: 1},
-		{down: true},
-		{down: true, notReporting: "ConnectionRefused"},
-		{value: 30, delta: 9},
+		{value: 12, delta: 2, nmaDelta: 1},
+		{value: 15, delta: 3, nmaDelta: 1}, // 503: not advanced
+		{value: 16, delta: 4, nmaDelta: 2},
+		{value: 20, delta: 4, nmaDelta: 1}, // 400: dropped, so advanced
+		{value: 21, delta: 1, nmaDelta: 1},
+		{down: true, nmaDelta: 1},
+		{down: true, notReporting: "ConnectionRefused", nmaDelta: 1},
+		{value: 30, delta: 9, nmaDelta: 1},
 	}
 	for i, s := range steps {
 		ipamd.set(s.value, s.down)
+		checks.Inc()
 		m.runInterval(context.Background(), time.Unix(int64(i)*300, 0), time.Unix(int64(i+1)*300, 0))
 		ext.mu.Lock()
 		require.Len(t, ext.reports, i+1, "one report per interval")
@@ -153,6 +165,13 @@ targets:
 			assert.Contains(t, got, nodetelemetry.MetricEksNotReporting, "step %d", i)
 		} else {
 			assert.NotContains(t, got, nodetelemetry.MetricEksNotReporting, "step %d", i)
+		}
+
+		nma := scopeMetrics(md, "node-monitoring-agent")
+		if s.nmaDelta == 0 {
+			assert.NotContains(t, nma, "nma_test_checks_total", "step %d: no baseline yet", i)
+		} else if assert.Contains(t, nma, "nma_test_checks_total", "step %d", i) {
+			assert.Equal(t, s.nmaDelta, nma["nma_test_checks_total"].Sum().DataPoints().At(0).DoubleValue(), "step %d", i)
 		}
 	}
 }
