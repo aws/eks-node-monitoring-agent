@@ -201,6 +201,20 @@ func TestBlockDeviceIOErrors(t *testing.T) {
 			expectedLoc:    "sector 7654321",
 		},
 		{
+			name:           "I/O error on nvme1n1 without function name",
+			logLine:        "[12345.678901] I/O error, dev nvme1n1, sector 1234567 op 0x0:(READ) flags 0x80700 phys_seg 1 prio class 2",
+			shouldDetect:   true,
+			expectedDevice: "nvme1n1",
+			expectedLoc:    "sector 1234567",
+		},
+		{
+			name:           "Buffer I/O error on dev nvme1n1p1",
+			logLine:        "[12345.678901] Buffer I/O error on dev nvme1n1p1, logical block 209713024, async page read",
+			shouldDetect:   true,
+			expectedDevice: "nvme1n1p1",
+			expectedLoc:    "logical block 209713024",
+		},
+		{
 			name:         "Non-I/O error log line",
 			logLine:      "[12345.678901] Some other kernel message",
 			shouldDetect: false,
