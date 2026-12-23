@@ -163,27 +163,25 @@ func (m *StorageMonitor) handleKubeletLogs(line string) error {
 // Regex patterns for detecting I/O errors on block devices
 // Matches patterns like:
 // - "end_request: I/O error, dev sde, sector 52428288"
-// - "Buffer I/O error on device md0, logical block 209713024"
 // - "blk_update_request: I/O error, dev nvme1n1, sector 12345"
+// - "I/O error, dev nvme1n1, sector 12345 op 0x0:(READ)" (no function name since Linux 5.16)
+// - "Buffer I/O error on device md0, logical block 209713024"
+// - "Buffer I/O error on dev nvme1n1, logical block 0, async page read"
 var (
-	ioErrorEndRequest = regexp.MustCompile(`end_request: I/O error, dev ([a-z0-9-]+), sector ([0-9]+)`)
-	ioErrorBufferIO   = regexp.MustCompile(`Buffer I/O error on device ([a-z0-9-]+), logical block ([0-9]+)`)
-	ioErrorBlkUpdate  = regexp.MustCompile(`blk_update_request: I/O error, dev ([a-z0-9-]+), sector ([0-9]+)`)
+	ioErrorRequest  = regexp.MustCompile(`I/O error, dev ([a-z0-9-]+), sector ([0-9]+)`)
+	ioErrorBufferIO = regexp.MustCompile(`Buffer I/O error on dev(?:ice)? ([a-z0-9-]+), logical block ([0-9]+)`)
 )
 
 func (m *StorageMonitor) handleBlockDeviceIOErrors(line string) error {
 	var device string
 	var location string
 
-	if matches := ioErrorEndRequest.FindStringSubmatch(line); len(matches) > 2 {
+	if matches := ioErrorRequest.FindStringSubmatch(line); len(matches) > 2 {
 		device = matches[1]
 		location = fmt.Sprintf("sector %s", matches[2])
 	} else if matches := ioErrorBufferIO.FindStringSubmatch(line); len(matches) > 2 {
 		device = matches[1]
 		location = fmt.Sprintf("logical block %s", matches[2])
-	} else if matches := ioErrorBlkUpdate.FindStringSubmatch(line); len(matches) > 2 {
-		device = matches[1]
-		location = fmt.Sprintf("sector %s", matches[2])
 	} else {
 		return nil
 	}
