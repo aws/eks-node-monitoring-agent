@@ -48,7 +48,7 @@ func newCollector(t *testing.T, tg *target, mutate func(*HTTPConfig)) *HTTPColle
 		Path:     "/metrics",
 		Timeout:  time.Second,
 		MaxBytes: 1 << 20,
-		Metrics: []config.MetricSpec{
+		Metrics: []config.ResolvedMetric{
 			{Name: "depth", Type: config.MetricTypeGauge, Unit: "1", Labels: []string{"api"}, Aggregate: "max", MaxSeries: 50},
 			{Name: "errors_total", Type: config.MetricTypeCounter, Unit: "1", Labels: []string{"api"}, MaxSeries: 50},
 		},
@@ -169,4 +169,44 @@ func TestHTTPCollector_LogsFailureBeforeSeen(t *testing.T) {
 	}
 	require.Len(t, logs, 1, "a target that's never been seen still logs its first failure, once")
 	assert.Contains(t, logs[0], `"reason"="ConnectionRefused"`)
+}
+
+func TestHTTPCollector_TypeMismatches(t *testing.T) {
+	var logged []string
+	tg := &target{}
+	c := newCollector(t, tg, func(cfg *HTTPConfig) {
+		cfg.Logger = funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+	})
+	tg.set("# TYPE depth counter\ndepth 1\n# TYPE errors_total counter\nerrors_total 1\n")
+	c.Scrape(context.Background())
+	res := c.Scrape(context.Background())
+	assert.Empty(t, res.Failure, "a mismatch doesn't fail the scrape")
+	assert.Empty(t, metric(res, "depth"))
+	assert.Len(t, metric(res, "errors_total").Sums, 1, "the target's other metrics are still sent")
+	require.Len(t, logged, 1, "logged once, not on every scrape")
+	for _, want := range []string{`"component"="ipamd"`, `"metric"="depth"`, `"configured"="gauge"`, `"exposed"="counter"`} {
+		assert.Contains(t, logged[0], want)
+	}
+
+	tg.set("# TYPE depth gauge\ndepth 4\n")
+	res = c.Scrape(context.Background())
+	assert.Len(t, metric(res, "depth").Gauges, 1, "sent once it's exposed as the configured type")
+	assert.Len(t, logged, 1)
+
+	tg.set("# TYPE depth counter\ndepth 1\n")
+	c.Scrape(context.Background())
+	assert.Len(t, logged, 2, "a mismatch that comes back is logged again")
+}
+
+func TestGauges_Aggregates(t *testing.T) {
+	series := []Series{{Value: 3}, {Value: 7}, {Value: 5}}
+	for aggregate, want := range map[config.Aggregation]float64{
+		config.AggregateSum: 15,
+		config.AggregateMax: 7,
+		config.AggregateMin: 3,
+	} {
+		points := gauges(series, config.ResolvedMetric{Type: config.MetricTypeGauge, Aggregate: aggregate})
+		require.Len(t, points, 1, aggregate)
+		assert.Equal(t, want, points[0].Value, aggregate)
+	}
 }

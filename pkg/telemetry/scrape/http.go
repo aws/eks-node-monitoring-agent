@@ -32,7 +32,7 @@ type HTTPConfig struct {
 	// Identity, if set, is a metric every response must contain.
 	Identity string
 	// Metrics is the allowlist, with MaxSeries already resolved.
-	Metrics []config.MetricSpec
+	Metrics []config.ResolvedMetric
 	// NotReportingAfter is how many failed scrapes in a row it takes to report
 	// the target as not reporting.
 	NotReportingAfter int
@@ -59,7 +59,7 @@ type HTTPConfig struct {
 // labels.
 type HTTPCollector struct {
 	cfg      HTTPConfig
-	allow    map[string]config.MetricSpec
+	allow    map[string]config.ResolvedMetric
 	url      string
 	client   *http.Client
 	failures int
@@ -67,6 +67,9 @@ type HTTPCollector struct {
 	// lastFailure is the reason and HTTP status of the last failed scrape, so a
 	// failure is logged when it changes rather than on every scrape.
 	lastFailure failure
+	// lastMismatches are the last successful scrape's TypeMismatches, so that
+	// they're logged only when they change to mismatch.
+	lastMismatches map[string]string
 
 	mu        sync.Mutex
 	baselines *Baselines
@@ -77,7 +80,7 @@ func NewHTTPCollector(cfg HTTPConfig) *HTTPCollector {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	allow := map[string]config.MetricSpec{}
+	allow := map[string]config.ResolvedMetric{}
 	for _, spec := range cfg.Metrics {
 		allow[spec.Name] = spec
 	}
@@ -107,17 +110,18 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 		return collector.failed(failed)
 	}
 	collector.failures, collector.seen, collector.lastFailure = 0, true, failure{}
+	collector.logTypeMismatches(parsed.TypeMismatches)
 
 	res := Result{Scope: nodetelemetry.Scope{Name: collector.cfg.Scope, Insights: parsed.Insights}}
 	counters := map[string][]Series{}
 	for name, series := range parsed.Series {
 		spec := collector.allow[name]
-		if spec.Type == config.MetricTypeCounter {
+		switch spec.Type {
+		case config.MetricTypeCounter:
 			counters[name] = series
-			continue
+		case config.MetricTypeGauge:
+			res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: spec.Unit, Gauges: gauges(series, spec)})
 		}
-		// TODO: constrain to accepted config fields after adding config validation
-		res.Metrics = append(res.Metrics, nodetelemetry.Metric{Name: name, Unit: spec.Unit, Gauges: gauges(series, spec)})
 	}
 	collector.mu.Lock()
 	deltas := collector.baselines.Observe(now, counters)
@@ -132,6 +136,17 @@ func (collector *HTTPCollector) Scrape(ctx context.Context) Result {
 		collector.baselines.Advance()
 	}
 	return res
+}
+
+// logTypeMismatches logs the metrics left out because they're exposed as another
+// type than configured, unless the last scrape had the same mismatch.
+func (collector *HTTPCollector) logTypeMismatches(mismatches map[string]string) {
+	for name, exposed := range mismatches {
+		if collector.lastMismatches[name] != exposed {
+			collector.cfg.Logger.Info("telemetry metric not sent: its configured type isn't the one exposed", "component", collector.cfg.Scope, "metric", name, "configured", collector.allow[name].Type, "exposed", exposed)
+		}
+	}
+	collector.lastMismatches = mismatches
 }
 
 // failure is why a scrape failed: its not-reporting reason, the HTTP status if
@@ -202,21 +217,23 @@ func (collector *HTTPCollector) failed(failed failure) Result {
 	return res
 }
 
-func gauges(series []Series, spec config.MetricSpec) []nodetelemetry.GaugePoint {
+func gauges(series []Series, spec config.ResolvedMetric) []nodetelemetry.GaugePoint {
 	byKey := map[string]*nodetelemetry.GaugePoint{}
 	for _, sample := range series {
 		attrs := kept(sample.Labels, spec.Labels)
 		key := seriesKey("", attrs)
 		point, ok := byKey[key]
-		switch {
-		case !ok:
+		if !ok {
 			byKey[key] = &nodetelemetry.GaugePoint{Value: sample.Value, Attrs: attrs}
-		case spec.Aggregate == config.AggregateMax:
-			point.Value = max(point.Value, sample.Value)
-		case spec.Aggregate == config.AggregateMin:
-			point.Value = min(point.Value, sample.Value)
-		default:
+			continue
+		}
+		switch spec.Aggregate {
+		case config.AggregateSum:
 			point.Value += sample.Value
+		case config.AggregateMax:
+			point.Value = max(point.Value, sample.Value)
+		case config.AggregateMin:
+			point.Value = min(point.Value, sample.Value)
 		}
 	}
 	out := make([]nodetelemetry.GaugePoint, 0, len(byKey))
@@ -226,7 +243,7 @@ func gauges(series []Series, spec config.MetricSpec) []nodetelemetry.GaugePoint 
 	return out
 }
 
-func sums(deltas []Delta, allow map[string]config.MetricSpec) map[string][]nodetelemetry.SumPoint {
+func sums(deltas []Delta, allow map[string]config.ResolvedMetric) map[string][]nodetelemetry.SumPoint {
 	byKey := map[string]map[string]*nodetelemetry.SumPoint{}
 	for _, delta := range deltas {
 		attrs := kept(delta.Series.Labels, allow[delta.Metric].Labels)

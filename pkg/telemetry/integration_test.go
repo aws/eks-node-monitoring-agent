@@ -105,6 +105,7 @@ targets:
     metrics:
       - { name: awscni_aws_api_error_count, type: counter, unit: "1", labels: [api] }
 `, host, port)), cfg))
+	require.NoError(t, cfg.Validate())
 	collectors, wait := BuildCollectors(cfg, logr.Discard())
 	require.Len(t, collectors, 1)
 
