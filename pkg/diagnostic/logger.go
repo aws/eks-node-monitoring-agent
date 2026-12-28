@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,14 +44,18 @@ type diagnosticLogger struct {
 	// producers are built once and reused for every cycle so that they can
 	// track whether a previous run of themselves is still outstanding.
 	producers []*producer
-	// sectionBytes is the per section budget for the console buffer.
-	sectionBytes int
+	// budget is the number of bytes one cycle may write, headers included.
+	budget int
 }
 
 // producer emits the body of one console section.
 type producer struct {
 	name string
 	fn   func(context.Context) []byte
+	// keepHead trims the section from the end instead of the start. It is set
+	// for sections that are ranked most important first, such as the process
+	// and disk tables; log sections keep their newest lines instead.
+	keepHead bool
 
 	// running reports whether a previous cycle's run of this producer has not
 	// returned yet. A collector blocked in uninterruptible sleep never returns,
@@ -74,6 +78,11 @@ const (
 	// It is generously larger than any per-section console budget, so the
 	// tail-trimmed output is unchanged while memory stays bounded.
 	maxTailReadBytes = 256 * 1024
+	// cycleBudget is the number of bytes one cycle writes at most. EC2 keeps
+	// the last 64 KiB of console output; the rest of that is left for the
+	// kernel and systemd lines around the cycle, such as a shutdown, so that a
+	// full cycle is still in the window after the instance stops.
+	cycleBudget = 56_000
 	// journalMaxLines bounds journalctl output; without a limit the entire
 	// unit journal is buffered into memory each cycle and grows unbounded
 	// over the node's lifetime. Chosen to comfortably exceed the section budget.
@@ -159,45 +168,32 @@ func NewDiagnosticLogger(writer io.Writer, settings Settings) diagnosticLogger {
 		}
 	}
 
+	window := journalWindow(settings.LogInterval)
+	// sections are written in this order. Each one is collected before any is
+	// written, so that the budget can be shared out by what each one needs.
 	producers := []*producer{
-		{name: "cpu", fn: cpuUsage},
+		{name: "system", fn: sharedSystem.collect},
 		{name: "memory", fn: memoryUsage},
 		{name: "pressure", fn: pressure},
 		{name: "vmstat", fn: sharedVmstat.collect},
-		{name: "disk", fn: diskUsage},
-		{name: "interfaces", fn: listNetworkInterfaces},
-		{name: "ipamd", fn: func(context.Context) []byte { return tailx(ipamd(), 5000) }},
+		{name: "cpu", fn: sharedProcesses.collect, keepHead: true},
+		{name: "disk", fn: diskUsage, keepHead: true},
+		{name: "interfaces", fn: listNetworkInterfaces, keepHead: true},
 		{name: "apiserver", fn: func(context.Context) []byte { return testAPIServerEndpoint(settings.ApiServerEndpoint) }},
+		{name: "systemd", fn: systemdStatus, keepHead: true},
+		{name: "healthchecker", fn: sharedHealthchecker.collect, keepHead: true},
 		{name: "dmesg", fn: dmesg},
-		{name: "systemd", fn: func(ctx context.Context) []byte { return systemdStatus(ctx, "containerd", "kubelet") }},
-		{name: "kubelet", fn: func(ctx context.Context) []byte { return journalctl(ctx, "kubelet") }},
-		{name: "containerd", fn: func(ctx context.Context) []byte { return journalctl(ctx, "containerd") }},
+		{name: "ipamd", fn: func(context.Context) []byte { return ipamdLog() }},
+		{name: "agents", fn: func(ctx context.Context) []byte { return journalSection(ctx, window, agentUnits...) }},
+		{name: "kubelet", fn: func(ctx context.Context) []byte { return journalSection(ctx, window, "kubelet") }},
+		{name: "containerd", fn: func(ctx context.Context) []byte { return journalSection(ctx, window, "containerd") }},
 	}
-
-	// to calculate the sections size that would best fit in the 68K buffer, we
-	// compute the remaining buffer length after subtracting out sections in
-	// known and/or stable sizes
-	const bufferLength = 68_000
-	const headerBytes = 40
-	constLengthSections := []int{
-		1503, // memory
-		500,  // pressure
-		1100, // vmstat
-		1505, // apiserver
-		2900, // systemd
-		5000, // ipamd
-	}
-	constSectionBytes := 0
-	for _, length := range constLengthSections {
-		constSectionBytes += length
-	}
-	freeBytes := bufferLength - (constSectionBytes + (len(producers) * headerBytes))
 
 	return diagnosticLogger{
-		settings:     settings,
-		writer:       writer,
-		producers:    producers,
-		sectionBytes: freeBytes / (len(producers) - len(constLengthSections)),
+		settings:  settings,
+		writer:    writer,
+		producers: producers,
+		budget:    cycleBudget,
 	}
 }
 
@@ -219,12 +215,31 @@ func (l diagnosticLogger) Start(ctx context.Context) error {
 // RunOnce writes exactly one cycle of diagnostic sections and returns. Every
 // section is emitted, whether or not its collector produced anything, and the
 // cycle is bounded by CollectorTimeout per collector.
+//
+// All sections are collected before any is written, and the cycle budget is
+// then shared out by what each section needs: bytes a small section does not
+// use go to the sections that would otherwise be cut, instead of every
+// section getting the same fixed share.
 func (l diagnosticLogger) RunOnce(ctx context.Context) {
-	for _, producer := range l.producers {
+	type section struct {
+		header string
+		body   []byte
+	}
+	sections := make([]section, len(l.producers))
+	needs := make([]int, len(l.producers))
+	bodyBudget := l.budget
+	for i, producer := range l.producers {
 		timestamp := time.Now().UTC().Format(time.RFC3339)
-		header := strings.Join([]string{sectionMarker, timestamp, producer.name}, "|")
-		data := tailx(l.collect(ctx, producer), l.sectionBytes)
-		if _, err := fmt.Fprintf(l.writer, "%s\n%s\n", header, data); err != nil {
+		sections[i].header = strings.Join([]string{sectionMarker, timestamp, producer.name}, "|")
+		sections[i].body = l.collect(ctx, producer)
+		needs[i] = len(sections[i].body)
+		// the header line and the newline after the body
+		bodyBudget -= len(sections[i].header) + 2
+	}
+	shares := shareBudget(needs, bodyBudget)
+	for i, producer := range l.producers {
+		data := trimSection(sections[i].body, shares[i], producer.keepHead)
+		if _, err := fmt.Fprintf(l.writer, "%s\n%s\n", sections[i].header, data); err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				log.FromContext(ctx).Error(err, "console write timed out; skipping rest of diagnostic cycle", "section", producer.name)
 				return
@@ -232,6 +247,55 @@ func (l diagnosticLogger) RunOnce(ctx context.Context) {
 			log.FromContext(ctx).Error(err, "error logging to writer")
 		}
 	}
+}
+
+// shareBudget splits budget between sections that need the given number of
+// bytes, so that no section gets more than it needs and the sections that are
+// cut all get the same share (max-min fairness).
+func shareBudget(needs []int, budget int) []int {
+	shares := make([]int, len(needs))
+	order := make([]int, len(needs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return needs[order[a]] < needs[order[b]] })
+	remaining := max(budget, 0)
+	for n, i := range order {
+		fair := remaining / (len(order) - n)
+		shares[i] = min(needs[i], fair)
+		remaining -= shares[i]
+	}
+	return shares
+}
+
+// truncatedMarker is written in place of the bytes a section was cut by.
+const truncatedMarker = "[... %d bytes cut to fit the console budget]"
+
+// trimSection cuts body to at most n bytes at a line boundary, from the start
+// or from the end, and says how much it cut.
+func trimSection(body []byte, n int, keepHead bool) []byte {
+	if len(body) <= n {
+		return body
+	}
+	room := max(n-len(truncatedMarker)-8, 0)
+	if keepHead {
+		head := headx(body, room)
+		return append(append([]byte{}, head...), fmt.Sprintf(truncatedMarker, len(body)-len(head))...)
+	}
+	tail := tailx(body, room)
+	return append([]byte(fmt.Sprintf(truncatedMarker+"\n", len(body)-len(tail))), tail...)
+}
+
+// headx returns up to the first n bytes of buf, cut after the last line feed
+// within them if there is one.
+func headx(buf []byte, n int) []byte {
+	if len(buf) <= n {
+		return buf
+	}
+	if i := bytes.LastIndexByte(buf[:n], '\n'); i >= 0 {
+		return buf[:i+1]
+	}
+	return buf[:n]
 }
 
 // collect returns the producer's output, or a notice to emit in its place when
@@ -315,26 +379,6 @@ func commandOutput(ctx context.Context, name string, arg ...string) []byte {
 	} else {
 		return out
 	}
-}
-
-func systemdStatus(ctx context.Context, services ...string) []byte {
-	args := []string{"status", "--all", "-n", "0"}
-	return commandOutput(ctx, "systemctl", append(args, services...)...)
-}
-
-func journalctl(ctx context.Context, unit string) []byte {
-	// Bound the journal read with --lines: without it the entire unit journal
-	// is buffered into memory each cycle and grows unbounded over the node's
-	// lifetime. The output is tail-trimmed to the section budget anyway.
-	return commandOutput(ctx, "journalctl", "-o", "short-iso-precise", "--unit", unit, "--lines", journalMaxLines)
-}
-
-func cpuUsage(ctx context.Context) []byte {
-	return commandOutput(ctx, "ps", "aux")
-}
-
-func diskUsage(ctx context.Context) []byte {
-	return commandOutput(ctx, "df", "-T")
 }
 
 func memoryUsage(context.Context) []byte {
@@ -482,35 +526,6 @@ func parseVmstat(data []byte) map[string]uint64 {
 	return values
 }
 
-func listNetworkInterfaces(context.Context) []byte {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return []byte(fmt.Sprintf("failed to get network interfaces due to: %s", err))
-	}
-	var out bytes.Buffer
-	for _, i := range interfaces {
-		addrs, _ := i.Addrs()
-		fmt.Fprintf(&out, "%d %s", i.Index, i.Name)
-		for _, addr := range addrs {
-			fmt.Fprintf(&out, " %s", addr)
-		}
-		if len(i.HardwareAddr) > 0 {
-			fmt.Fprintf(&out, " MAC: %s", i.HardwareAddr)
-		}
-		fmt.Fprintf(&out, " MTU: %d Flags: %s", i.MTU, i.Flags)
-		fmt.Fprintln(&out)
-	}
-	return out.Bytes()
-}
-
-func dmesg(ctx context.Context) []byte {
-	return commandOutput(ctx, "dmesg")
-}
-
-func ipamd() []byte {
-	return readFileTail("/var/log/aws-routed-eni/ipamd.log", maxTailReadBytes)
-}
-
 // readFileTail returns up to the last n bytes of the file at path without
 // reading the whole file into memory. Large logs (which grow over the node's
 // lifetime) would otherwise be fully buffered on every cycle; the caller still
@@ -554,22 +569,6 @@ var apiServerClient = &http.Client{
 		// Matches http.DefaultTransport and the API server's own idle timeout.
 		IdleConnTimeout: 90 * time.Second,
 	},
-}
-
-func testAPIServerEndpoint(host string) []byte {
-	url := fmt.Sprintf("%s/livez?verbose", host)
-	r, err := apiServerClient.Get(url)
-	if err != nil {
-		return []byte(fmt.Sprintf("failed to make request endpoint due to: %s\n", err))
-	}
-	// the body must be closed for the connection to be released, whether or not
-	// it is read successfully below.
-	defer r.Body.Close()
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return []byte(fmt.Sprintf("failed to read response body due to: %s\n", err))
-	}
-	return body
 }
 
 // tailx returns up to n bytes of the buffer truncated at the point where the

@@ -57,8 +57,9 @@ func TestAPIServerEndpointReusesConnection(t *testing.T) {
 	defer server.Close()
 
 	for i := 0; i < 3; i++ {
-		body := testAPIServerEndpoint(server.URL)
-		require.Equal(t, "livez check passed", string(body), "call %d", i+1)
+		body := string(testAPIServerEndpoint(server.URL))
+		require.Contains(t, body, ": 200 OK in ", "call %d", i+1)
+		require.NotContains(t, body, "livez check passed", "a healthy check is one line, call %d", i+1)
 	}
 
 	assert.Equal(t, int32(1), newConnections.Load(),
@@ -76,10 +77,10 @@ func TestAPIServerEndpointUnreachable(t *testing.T) {
 // host collectors so that blocking behaviour can be exercised directly.
 func newTestLogger(w io.Writer, timeout time.Duration, producers ...*producer) diagnosticLogger {
 	return diagnosticLogger{
-		settings:     Settings{LogInterval: time.Hour, CollectorTimeout: timeout},
-		writer:       w,
-		producers:    producers,
-		sectionBytes: 4096,
+		settings:  Settings{LogInterval: time.Hour, CollectorTimeout: timeout},
+		writer:    w,
+		producers: producers,
+		budget:    1 << 20,
 	}
 }
 
@@ -268,7 +269,7 @@ func TestNewDiagnosticLoggerDefaults(t *testing.T) {
 	assert.Equal(t, defaultCollectorTimeout, logger.settings.CollectorTimeout)
 	assert.Equal(t, 5*time.Minute, logger.settings.LogInterval)
 	assert.NotEmpty(t, logger.producers, "producers must be built up front so they can track outstanding runs")
-	assert.Positive(t, logger.sectionBytes)
+	assert.Equal(t, cycleBudget, logger.budget)
 
 	t.Run("RespectsExplicitTimeout", func(t *testing.T) {
 		logger := NewDiagnosticLogger(io.Discard, Settings{CollectorTimeout: time.Second})
