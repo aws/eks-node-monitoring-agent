@@ -79,8 +79,15 @@
                 },
                 "probePort": {
                     "type": "integer",
-                    "description": "Health probe port for the eks node monitoring agent. Used for both the --probe-address arg and the liveness probe.",
+                    "description": "Health probe port for the eks node monitoring agent. Used for the --probe-address arg, the liveness probe and the container's probe port.",
                     "default": 8002
+                },
+                "metricsPort": {
+                    "type": "integer",
+                    "description": "Metrics port for the eks node monitoring agent. Used for both the --metrics-address arg and the container's metrics port. A --metrics-address in additionalArgs that sets another address overrides it.",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "default": 8003
                 },
                 "resources": {
                     "$ref": "#/definitions/Resources"
