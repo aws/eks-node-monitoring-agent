@@ -117,7 +117,7 @@ The following table lists the configurable parameters for this chart and their d
 | global.podLabels | object | `{}` | Labels applied to eks-node-monitoring-agent and dcgm-exporter (can be overridden by component-specific labels) |
 | imagePullSecrets | list | `[]` | Docker registry pull secrets |
 | nameOverride | string | `"eks-node-monitoring-agent"` | A name override for the chart |
-| nodeAgent.additionalArgs | list | `["--metrics-address=:8003"]` | List of additional container arguments for the eks-node-monitoring-agent |
+| nodeAgent.additionalArgs | list | `[]` | List of additional container arguments for the eks-node-monitoring-agent |
 | nodeAgent.affinity | object | see [`values.yaml`](./values.yaml) | Map of pod affinities for the eks-node-monitoring-agent |
 | nodeAgent.dcgmAddress | string | `""` | Optional DCGM hostengine endpoint. When empty, the agent uses localhost:5555. |
 | nodeAgent.dnsPolicy | string | `""` | Optional pod DNS policy. Set to ClusterFirstWithHostNet when dcgmAddress uses a Kubernetes Service hostname. |
@@ -129,13 +129,14 @@ The following table lists the configurable parameters for this chart and their d
 | nodeAgent.image.region | string | `"us-west-2"` | ECR repository region for the eks-node-monitoring-agent |
 | nodeAgent.image.tag | string | `"v1.7.8-eksbuild.1"` | Image tag for the eks-node-monitoring-agent |
 | nodeAgent.ipamdIntrospectionAddress | string | `""` | Optional ipamd introspection API address (host:port). When empty, the agent uses localhost:61679. Set when the VPC CNI is configured with INTROSPECTION_BIND_ADDRESS, e.g. "169.254.1.1:61679". |
+| nodeAgent.metricsPort | int | `8003` | Metrics port for the eks-node-monitoring-agent. Used for both the --metrics-address arg and the container's "metrics" port. Set this to change the metrics port. If additionalArgs also sets --metrics-address to another address, that flag wins and the chart does not declare a "metrics" port. |
 | nodeAgent.monitors | object | `{}` | Per-monitor configuration keyed by plugin name. See the main README for details. |
 | nodeAgent.nodeSelector | object | `{}` | Node labels required for the eks-node-monitoring-agent to be scheduled on a node. |
 | nodeAgent.nvidiaDriverRoot | string | `""` | Override for the NVIDIA driver root path. Only needed when the GPU Operator uses a non standard driver install directory (default auto detects /run/nvidia/driver). |
 | nodeAgent.podAnnotations | object | `{}` | Pod annotations applied to the eks-node-monitoring-agent |
 | nodeAgent.podLabels | object | `{}` | Pod labels applied to the eks-node-monitoring-agent |
 | nodeAgent.priorityClassName | string | `"system-node-critical"` | PriorityClass for the eks-node-monitoring-agent. |
-| nodeAgent.probePort | int | `8002` | Health probe port for the eks-node-monitoring-agent. Used for both the --probe-address arg and the liveness probe. |
+| nodeAgent.probePort | int | `8002` | Health probe port for the eks-node-monitoring-agent. Used for the --probe-address arg, the liveness probe and the container's "probe" port. If additionalArgs also sets --probe-address to another port, the chart does not declare a "probe" port. |
 | nodeAgent.resizePolicy | list | `[]` | Container resize policy for in-place pod vertical scaling (requires Kubernetes 1.33+) |
 | nodeAgent.resources | object | `{"limits":{"cpu":"250m","memory":"200Mi"},"requests":{"cpu":"10m","memory":"30Mi"}}` | Container resources for the eks-node-monitoring-agent |
 | nodeAgent.securityContext | object | `{"capabilities":{"add":["NET_ADMIN"]},"privileged":true}` | Container Security context for the eks-node-monitoring-agent |
