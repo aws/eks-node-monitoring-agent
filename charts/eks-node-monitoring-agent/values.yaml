@@ -44,11 +44,16 @@ nodeAgent:
     # -- Container pull policyfor the eks-node-monitoring-agent
     pullPolicy: IfNotPresent
   # -- Health probe port for the eks-node-monitoring-agent.
-  # Used for both the --probe-address arg and the liveness probe.
+  # Used for the --probe-address arg, the liveness probe and the container's "probe" port.
+  # If additionalArgs also sets --probe-address to another port, the chart does not declare a "probe" port.
   probePort: 8002
+  # -- Metrics port for the eks-node-monitoring-agent.
+  # Used for both the --metrics-address arg and the container's "metrics" port.
+  # Set this to change the metrics port. If additionalArgs also sets --metrics-address to
+  # another address, that flag wins and the chart does not declare a "metrics" port.
+  metricsPort: 8003
   # -- List of additional container arguments for the eks-node-monitoring-agent
-  additionalArgs:
-    - "--metrics-address=:8003"
+  additionalArgs: []
   # -- Optional DCGM hostengine endpoint. When empty, the agent uses localhost:5555.
   dcgmAddress: ""
   # -- Optional ipamd introspection API address (host:port). When empty, the agent uses localhost:61679.

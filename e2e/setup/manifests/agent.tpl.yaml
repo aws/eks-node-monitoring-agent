@@ -414,6 +414,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          ports:
+            - name: probe
+              containerPort: 8002
+              protocol: TCP
+            - name: metrics
+              containerPort: 8003
+              protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz

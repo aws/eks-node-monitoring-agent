@@ -51,8 +51,26 @@ spec:
         - name: {{ .Chart.Name }}
           image: {{ template "eks-node-monitoring-agent.image" . }}
           imagePullPolicy: {{ .Values.nodeAgent.image.pullPolicy }}
+          {{- /* An address flag in additionalArgs overrides the chart's port value, so the chart does not declare a port it cannot know.
+                 A flag that only repeats the chart's own value (such as the old default "--metrics-address=:8003") changes nothing and is ignored here. */}}
+          {{- $metricsPort := .Values.nodeAgent.metricsPort | default 8003 }}
+          {{- $probePort := .Values.nodeAgent.probePort | default 8002 }}
+          {{- $userMetricsAddress := false }}
+          {{- $userProbeAddress := false }}
+          {{- range .Values.nodeAgent.additionalArgs }}
+          {{- $arg := toString . }}
+          {{- if and (hasPrefix "--metrics-address" $arg) (ne $arg (printf "--metrics-address=:%v" $metricsPort)) }}
+          {{- $userMetricsAddress = true }}
+          {{- end }}
+          {{- if and (hasPrefix "--probe-address" $arg) (ne $arg (printf "--probe-address=:%v" $probePort)) }}
+          {{- $userProbeAddress = true }}
+          {{- end }}
+          {{- end }}
           args:
             - --probe-address=:{{ .Values.nodeAgent.probePort | default 8002 }}
+            {{- if not $userMetricsAddress }}
+            - --metrics-address=:{{ .Values.nodeAgent.metricsPort | default 8003 }}
+            {{- end }}
             {{- with .Values.nodeAgent.additionalArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -75,6 +93,19 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          {{- if not (and $userProbeAddress $userMetricsAddress) }}
+          ports:
+            {{- if not $userProbeAddress }}
+            - name: probe
+              containerPort: {{ .Values.nodeAgent.probePort | default 8002 }}
+              protocol: TCP
+            {{- end }}
+            {{- if not $userMetricsAddress }}
+            - name: metrics
+              containerPort: {{ .Values.nodeAgent.metricsPort | default 8003 }}
+              protocol: TCP
+            {{- end }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
