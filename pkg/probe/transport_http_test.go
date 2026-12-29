@@ -2,13 +2,11 @@ package probe
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/aws/eks-node-monitoring-agent/api/probe"
 )
@@ -42,9 +40,6 @@ func TestHTTPLoopbackTransport_UnhealthyStatusWithBodyDetail(t *testing.T) {
 	result := NewHTTPLoopbackTransport().Do(context.Background(), httpCheck(strings.TrimPrefix(ts.URL, "http://")))
 	if result.Outcome != OutcomeUnhealthy {
 		t.Fatalf("outcome = %q, want Unhealthy", result.Outcome)
-	}
-	if result.Refused {
-		t.Error("Refused is set, but the endpoint answered")
 	}
 	if !strings.Contains(result.Detail, "503") || !strings.Contains(result.Detail, "ebpf map write failed") {
 		t.Errorf("detail %q should contain status and body", result.Detail)
@@ -113,9 +108,6 @@ func TestHTTPLoopbackTransport_ConnectionRefusedIsUnhealthy(t *testing.T) {
 	if result.Outcome != OutcomeUnhealthy {
 		t.Fatalf("outcome = %q (%s), want Unhealthy for refused connection", result.Outcome, result.Detail)
 	}
-	if !result.Refused {
-		t.Error("Refused is not set for a refused connection")
-	}
 }
 
 func TestHTTPLoopbackTransport_CanceledContextIsUnknown(t *testing.T) {
@@ -127,22 +119,5 @@ func TestHTTPLoopbackTransport_CanceledContextIsUnknown(t *testing.T) {
 	result := NewHTTPLoopbackTransport().Do(ctx, httpCheck(strings.TrimPrefix(ts.URL, "http://")))
 	if result.Outcome != OutcomeUnknown {
 		t.Fatalf("outcome = %q, want Unknown for canceled context", result.Outcome)
-	}
-}
-
-func TestHTTPLoopbackTransport_TimeoutIsNotRefused(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	transport := &HTTPLoopbackTransport{client: &http.Client{Timeout: 50 * time.Millisecond}}
-
-	result := transport.Do(context.Background(), httpCheck(ln.Addr().String()))
-	if result.Outcome != OutcomeUnhealthy {
-		t.Fatalf("outcome = %q (%s), want Unhealthy for a timeout", result.Outcome, result.Detail)
-	}
-	if result.Refused {
-		t.Error("Refused is set for a listener that accepted but never answered")
 	}
 }

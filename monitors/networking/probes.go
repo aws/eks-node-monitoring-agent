@@ -2,12 +2,9 @@ package networking
 
 import (
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/shirou/gopsutil/v4/process"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
@@ -21,6 +18,13 @@ import (
 // at the 30s interval match that tolerance, so a normal restart is not
 // expected to raise a Fatal.
 const nonAutoIPAMDFailureThreshold = 10
+
+// ipamd serves gRPC on a Unix socket from VPC CNI v1.23.0, and on loopback TCP
+// before that.
+const (
+	ipamdGRPCSocketPath    = "/var/run/aws-node/ipamd.sock"
+	ipamdGRPCLegacyAddress = "127.0.0.1:50051"
+)
 
 // vpcCNIRetryPeriod is how often a non-Auto node checks for a VPC CNI that has
 // not started yet.
@@ -40,13 +44,14 @@ func (m *NetworkingMonitor) ipamdProbeSpec() (apiprobe.Spec, bool) {
 		if slices.Contains(tags, config.Hybrid) {
 			return apiprobe.Spec{}, false
 		}
-		// Outside Auto, ipamd runs in the hostNetwork aws-node pod with no
-		// systemd unit, so it is reached on its introspection port.
+		// Outside Auto, ipamd runs in the aws-node pod with no systemd unit.
+		// Its gRPC server cannot be turned off, because the CNI plugin uses
+		// it, and aws-node's own liveness probe asks the same health service.
 		liveness = apiprobe.Check{
-			Transport:    apiprobe.TransportHTTPLoopback,
-			Address:      config.IpamdIntrospectionAddress(),
-			Path:         "/v1/ipamd-env-settings",
-			ReasonOnFail: "IPAMDNotRunning",
+			Transport:       apiprobe.TransportGRPCHealth,
+			Address:         "unix://" + config.ToHostPath(ipamdGRPCSocketPath),
+			FallbackAddress: ipamdGRPCLegacyAddress,
+			ReasonOnFail:    "IPAMDNotRunning",
 		}
 		failureThreshold = nonAutoIPAMDFailureThreshold
 	}
@@ -65,7 +70,7 @@ func (m *NetworkingMonitor) ipamdProbeSpec() (apiprobe.Spec, bool) {
 }
 
 // vpcCNIInstalled reports whether the VPC CNI is on this node. On a node
-// running another CNI the HTTP probe would read connection refused as a dead
+// running another CNI nothing serves ipamd's gRPC, which would read as a dead
 // ipamd.
 func (m *NetworkingMonitor) vpcCNIInstalled() bool {
 	_, installed, err := m.isVPCCNIInstalled()
@@ -81,38 +86,13 @@ func (m *NetworkingMonitor) vpcCNIInstalled() bool {
 	return installed
 }
 
-// ipamdResultFilter turns a closed introspection port into Unknown when ipamd
-// is not the cause: the VPC CNI was removed, or ipamd is running with its
-// introspection server off or moved (DISABLE_INTROSPECTION or
-// INTROSPECTION_BIND_ADDRESS on aws-node).
+// ipamdResultFilter turns a failure into Unknown when the VPC CNI is not on
+// the node, so ipamd is not expected to be running.
 func (m *NetworkingMonitor) ipamdResultFilter(_ context.Context, _ apiprobe.Check, result probe.Result) probe.Result {
-	if result.Outcome != probe.OutcomeUnhealthy || !result.Refused {
-		return result
-	}
-	if !m.vpcCNIInstalled() {
+	if result.Outcome == probe.OutcomeUnhealthy && !m.vpcCNIInstalled() {
 		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: "the VPC CNI is not installed or could not be checked"}
 	}
-	running, err := m.ipamdRunning()
-	if err != nil {
-		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: fmt.Sprintf("checking for the ipamd process: %v", err)}
-	}
-	if running {
-		return probe.Result{Outcome: probe.OutcomeUnknown, Detail: "ipamd is running but its introspection port is not answering; introspection may be disabled or moved on aws-node"}
-	}
 	return result
-}
-
-func ipamdProcessRunning() (bool, error) {
-	procs, err := process.Processes()
-	if err != nil {
-		return false, err
-	}
-	for _, proc := range procs {
-		if name, _ := proc.Name(); strings.Contains(name, "aws-k8s-agent") {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // waitForVPCCNI checks for the VPC CNI every interval until it is found, and

@@ -28,6 +28,11 @@ const (
 	// unhealthy, including a unit that does not exist. A failure to reach
 	// D-Bus, including a call that times out, is unknown, not unhealthy.
 	TransportSystemdDBus TransportKind = "systemd-dbus"
+	// TransportGRPCHealth calls the standard gRPC health service
+	// (grpc.health.v1.Health/Check) for the whole server, at a loopback
+	// host:port or at unix:// followed by an absolute socket path. SERVING is
+	// healthy; any other status, an error, or nothing listening is unhealthy.
+	TransportGRPCHealth TransportKind = "grpc-health"
 )
 
 // Spec declares a health probe for one AWS-owned subagent. It is fully
@@ -91,8 +96,13 @@ type Check struct {
 	// http-loopback or a service unit name such as "ipamd.service" for
 	// systemd-dbus.
 	Address string `json:"address"`
+	// FallbackAddress is a second grpc-health target, tried when the server
+	// at Address does not report SERVING. Either one reporting SERVING is
+	// healthy. Use it for an agent that serves at different addresses in
+	// different versions.
+	FallbackAddress string `json:"fallbackAddress,omitempty"`
 	// Path is the HTTP request path, e.g. "/healthz". Required for
-	// http-loopback and must be empty for systemd-dbus.
+	// http-loopback and must be empty for the other transports.
 	Path string `json:"path,omitempty"`
 
 	// ReasonOnFail is the reason identifier (a key in reasons.yaml) emitted

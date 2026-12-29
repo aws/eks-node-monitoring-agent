@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,4 +340,50 @@ func TestRunner_StartExitsOnContextCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not exit on context cancellation")
 	}
+}
+
+// TestRunner_SpreadOutFailuresDoNotAccumulate uses the non-Auto ipamd
+// thresholds: an aws-node restart costs a few failed checks, and the healthy
+// checks between restarts must reset the count.
+func TestRunner_SpreadOutFailuresDoNotAccumulate(t *testing.T) {
+	spec := testSpec(false)
+	spec.FailureThreshold, spec.RecoveryThreshold = 10, 4
+	spec.StartupGracePeriod = metav1.Duration{Duration: 5 * time.Minute}
+	day := strings.Repeat("H", int(24*time.Hour/testInterval))
+
+	t.Run("restarts days apart", func(t *testing.T) {
+		script := strings.Repeat("H", 10)
+		restarts := []int{1, 2, 2, 1, 9, 2, 1, 2, 9, 1}
+		for _, failures := range restarts {
+			script += strings.Repeat("U", failures) + day
+		}
+		mgr := runScript(t, spec, script, "")
+		if len(mgr.notes) != len(restarts) {
+			t.Fatalf("got %d notes, want one summary per restart: %+v", len(mgr.notes), mgr.notes)
+		}
+		for _, n := range mgr.notes {
+			if n.severity != monitor.SeverityWarning {
+				t.Errorf("restart reported as %+v, want only Warning summaries", n)
+			}
+		}
+	})
+	t.Run("restarts back to back", func(t *testing.T) {
+		script := strings.Repeat("H", 10) + strings.Repeat("UUH", 50)
+		for _, n := range runScript(t, spec, script, "").notes {
+			if n.severity == monitor.SeverityFatal {
+				t.Fatalf("restarts with a healthy check between them fired %+v", n)
+			}
+		}
+	})
+	t.Run("an outage still fires, and clears after four healthy checks", func(t *testing.T) {
+		script := strings.Repeat("H", 10) + "UUH" + strings.Repeat("U", 10) + "HHHH" + day
+		want := []note{
+			{round: 13, reason: livenessReason, severity: monitor.SeverityWarning},
+			{round: 23, reason: livenessReason, severity: monitor.SeverityFatal},
+			{round: 27, reason: livenessReason, severity: monitor.SeverityFatal, resolved: true},
+		}
+		if mgr := runScript(t, spec, script, ""); !slices.Equal(mgr.notes, want) {
+			t.Errorf("notes = %+v, want %+v", mgr.notes, want)
+		}
+	})
 }

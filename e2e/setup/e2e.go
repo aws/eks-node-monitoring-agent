@@ -192,6 +192,7 @@ func TestWrapper(t *testing.T, Testenv env.Environment) {
 	Testenv.Test(t,
 		monitors.Soak(checkDaemonSet),
 		monitors.Generic(),
+		monitors.IPAMDProbe(),
 	)
 
 	t.Run("ParallelMonitors", func(t *testing.T) {

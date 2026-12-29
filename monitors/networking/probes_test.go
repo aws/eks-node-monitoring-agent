@@ -2,7 +2,6 @@ package networking
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -46,8 +45,14 @@ func TestIPAMDProbeSpec_NonAuto(t *testing.T) {
 	if spec.Subsystem != "ipamd" || live.ReasonOnFail != "IPAMDNotRunning" {
 		t.Errorf("unexpected identity: %+v", spec)
 	}
-	if live.Transport != apiprobe.TransportHTTPLoopback || live.Address != "localhost:61679" || live.Path != "/v1/ipamd-env-settings" {
-		t.Errorf("unexpected liveness check: %+v", live)
+	want := apiprobe.Check{
+		Transport:       apiprobe.TransportGRPCHealth,
+		Address:         "unix:///var/run/aws-node/ipamd.sock",
+		FallbackAddress: "127.0.0.1:50051",
+		ReasonOnFail:    "IPAMDNotRunning",
+	}
+	if live != want {
+		t.Errorf("liveness check = %+v, want %+v", live, want)
 	}
 	// The failure threshold intentionally differs from Auto Mode, where ipamd
 	// is a systemd unit that rarely restarts. Do not set the two equal.
@@ -60,28 +65,13 @@ func TestIPAMDProbeSpec_NonAuto(t *testing.T) {
 	}
 }
 
-func TestIPAMDProbeSpec_NonAutoIntrospectionAddressOverride(t *testing.T) {
+func TestIPAMDProbeSpec_NonAutoSocketUnderHostRoot(t *testing.T) {
+	t.Setenv(config.HOST_ROOT_ENV, "/host")
 	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-	t.Run("loopback is used", func(t *testing.T) {
-		t.Setenv(config.IPAMD_INTROSPECTION_ADDRESS_ENV, "127.0.0.1:12345")
-		spec, ok := mon.ipamdProbeSpec()
-		if !ok || spec.Checks.Liveness.Address != "127.0.0.1:12345" {
-			t.Fatalf("expected the override address, got %+v", spec)
-		}
-		if err := probe.Validate(spec); err != nil {
-			t.Errorf("spec is invalid: %v", err)
-		}
-	})
-	t.Run("link-local fails validation", func(t *testing.T) {
-		t.Setenv(config.IPAMD_INTROSPECTION_ADDRESS_ENV, "169.254.1.1:61679")
-		spec, ok := mon.ipamdProbeSpec()
-		if !ok {
-			t.Fatal("expected a spec")
-		}
-		if err := probe.Validate(spec); err == nil {
-			t.Fatal("expected a non-loopback address to fail validation, so Register skips the probe")
-		}
-	})
+	spec, _ := mon.ipamdProbeSpec()
+	if got := spec.Checks.Liveness.Address; got != "unix:///host/var/run/aws-node/ipamd.sock" {
+		t.Errorf("address = %q, want the socket under the host root", got)
+	}
 }
 
 func TestIPAMDProbeSpec_NoProbeOnHybrid(t *testing.T) {
@@ -167,28 +157,21 @@ func TestWaitForVPCCNI(t *testing.T) {
 }
 
 func TestIPAMDResultFilter(t *testing.T) {
-	refused := probe.Result{Outcome: probe.OutcomeUnhealthy, Detail: "connection refused", Refused: true}
-	answered := probe.Result{Outcome: probe.OutcomeUnhealthy, Detail: "500 Internal Server Error"}
+	unhealthy := probe.Result{Outcome: probe.OutcomeUnhealthy, Detail: "connection refused"}
 	healthy := probe.Result{Outcome: probe.OutcomeHealthy}
 	for _, tc := range []struct {
 		name         string
 		cniInstalled bool
-		running      bool
-		runningErr   error
 		in           probe.Result
 		want         probe.Outcome
 	}{
 		{name: "healthy passes through", cniInstalled: true, in: healthy, want: probe.OutcomeHealthy},
-		{name: "an error response passes through", cniInstalled: true, running: true, in: answered, want: probe.OutcomeUnhealthy},
-		{name: "VPC CNI removed", cniInstalled: false, in: refused, want: probe.OutcomeUnknown},
-		{name: "introspection off or moved", cniInstalled: true, running: true, in: refused, want: probe.OutcomeUnknown},
-		{name: "ipamd not running", cniInstalled: true, running: false, in: refused, want: probe.OutcomeUnhealthy},
-		{name: "process check fails", cniInstalled: true, runningErr: errors.New("no /proc"), in: refused, want: probe.OutcomeUnknown},
+		{name: "a failure with the VPC CNI installed passes through", cniInstalled: true, in: unhealthy, want: probe.OutcomeUnhealthy},
+		{name: "VPC CNI removed", cniInstalled: false, in: unhealthy, want: probe.OutcomeUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withVPCCNIPod(t, tc.cniInstalled)
 			mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
-			mon.ipamdRunning = func() (bool, error) { return tc.running, tc.runningErr }
 			got := mon.ipamdResultFilter(context.Background(), apiprobe.Check{}, tc.in)
 			if got.Outcome != tc.want {
 				t.Errorf("outcome = %q (%s), want %q", got.Outcome, got.Detail, tc.want)

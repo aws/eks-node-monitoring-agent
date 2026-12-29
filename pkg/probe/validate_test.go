@@ -35,6 +35,14 @@ func httpLiveness(address string) func(*probe.Spec) {
 	}
 }
 
+// grpcLiveness switches the liveness check to grpc-health at address, with
+// an optional fallback.
+func grpcLiveness(address, fallback string) func(*probe.Spec) {
+	return func(s *probe.Spec) {
+		s.Checks.Liveness = probe.Check{Transport: probe.TransportGRPCHealth, Address: address, FallbackAddress: fallback, ReasonOnFail: "IPAMDNotRunning"}
+	}
+}
+
 func TestValidate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -156,6 +164,51 @@ func TestValidate(t *testing.T) {
 			name:    "http-loopback rejects port zero",
 			mutate:  httpLiveness("127.0.0.1:0"),
 			wantErr: "invalid port",
+		},
+		{
+			name:   "grpc-health accepts a unix socket",
+			mutate: grpcLiveness("unix:///run/aws-node/ipamd.sock", ""),
+		},
+		{
+			name:   "grpc-health accepts a loopback address with a fallback",
+			mutate: grpcLiveness("unix:///run/aws-node/ipamd.sock", "127.0.0.1:50051"),
+		},
+		{
+			name:    "grpc-health rejects a relative socket path",
+			mutate:  grpcLiveness("unix://run/aws-node/ipamd.sock", ""),
+			wantErr: "absolute path",
+		},
+		{
+			name:    "grpc-health rejects a non-loopback address",
+			mutate:  grpcLiveness("10.0.0.1:50051", ""),
+			wantErr: "grpc-health address \"10.0.0.1:50051\" must use localhost or a loopback IP",
+		},
+		{
+			name:    "grpc-health rejects a non-loopback fallback",
+			mutate:  grpcLiveness("unix:///run/aws-node/ipamd.sock", "example.com:50051"),
+			wantErr: "must use localhost or a loopback IP",
+		},
+		{
+			name: "grpc-health does not use a path",
+			mutate: func(s *probe.Spec) {
+				grpcLiveness("127.0.0.1:50051", "")(s)
+				s.Checks.Liveness.Path = "/healthz"
+			},
+			wantErr: "grpc-health does not use a path",
+		},
+		{
+			name: "only grpc-health uses a fallback address",
+			mutate: func(s *probe.Spec) {
+				httpLiveness("127.0.0.1:8173")(s)
+				s.Checks.Liveness.FallbackAddress = "127.0.0.1:8174"
+			},
+			wantErr: "only grpc-health uses fallbackAddress",
+		},
+		{
+			name: "readiness can use grpc-health",
+			mutate: func(s *probe.Spec) {
+				s.Checks.Readiness = &probe.Check{Transport: probe.TransportGRPCHealth, Address: "127.0.0.1:50051", ReasonOnFail: "IPAMDNotReady"}
+			},
 		},
 		{
 			name: "readiness cannot use systemd-dbus",

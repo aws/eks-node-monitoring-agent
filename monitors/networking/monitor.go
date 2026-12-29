@@ -65,14 +65,11 @@ type criIPDetails struct {
 }
 
 type NetworkingMonitor struct {
-	manager            monitor.Manager
-	ctrdRuntimeService cri.RuntimeService
-	criIPCache         cache.Store // containerID -> IP and metadata
-	interfaceCache     cache.Store
-	log                logr.Logger
-	// ipamdRunning reports whether the ipamd process is running. Injectable
-	// for tests.
-	ipamdRunning          func() (bool, error)
+	manager               monitor.Manager
+	ctrdRuntimeService    cri.RuntimeService
+	criIPCache            cache.Store // containerID -> IP and metadata
+	interfaceCache        cache.Store
+	log                   logr.Logger
 	vpcCNICheckFailing    atomic.Bool
 	exec                  osext.Exec
 	runtimeContext        *config.RuntimeContext
@@ -194,7 +191,6 @@ func NewNetworkingMonitor(options ...Option) *NetworkingMonitor {
 		efaDriverNotified:    renotify.New[int](efaReNotifyInterval),
 		efaRailCountNotified: renotify.New[efaRailCount](efaReNotifyInterval),
 		ipRulesRecheckDelay:  defaultIPRulesRecheckDelay,
-		ipamdRunning:         ipamdProcessRunning,
 	}
 	m.getIPState = m.readIPState
 
@@ -303,9 +299,9 @@ func (m *NetworkingMonitor) Register(ctx context.Context, mgr monitor.Manager) e
 		runner, err := probe.NewRunner(spec, mgr, m.log, opts...)
 		switch {
 		case err != nil:
-			// An IPAMD_INTROSPECTION_ADDRESS off loopback fails validation.
-			// Skip the probe rather than fail Register, which stops the agent.
-			m.log.Error(err, "Skipping the ipamd probe", "env", config.IPAMD_INTROSPECTION_ADDRESS_ENV)
+			// A HOST_ROOT that makes the socket path relative fails
+			// validation. Skip the probe rather than stop the agent.
+			m.log.Error(err, "Skipping the ipamd probe")
 		case auto:
 			go runner.Start(ctx)
 		default:

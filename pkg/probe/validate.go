@@ -7,6 +7,7 @@ package probe
 import (
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -89,9 +90,12 @@ func validateCheck(name string, c probe.Check) error {
 	if c.Address == "" {
 		return fmt.Errorf("%s check is missing address", name)
 	}
+	if c.FallbackAddress != "" && c.Transport != probe.TransportGRPCHealth {
+		return fmt.Errorf("%s check: only grpc-health uses fallbackAddress", name)
+	}
 	switch c.Transport {
 	case probe.TransportHTTPLoopback:
-		if err := validateLoopbackAddress(c.Address); err != nil {
+		if err := validateLoopbackAddress(c.Transport, c.Address); err != nil {
 			return fmt.Errorf("%s check: %w", name, err)
 		}
 		if !strings.HasPrefix(c.Path, "/") {
@@ -107,6 +111,18 @@ func validateCheck(name string, c probe.Check) error {
 		if c.Path != "" {
 			return fmt.Errorf("%s check: systemd-dbus does not use a path, got %q", name, c.Path)
 		}
+	case probe.TransportGRPCHealth:
+		for _, address := range []string{c.Address, c.FallbackAddress} {
+			if address == "" {
+				continue
+			}
+			if err := validateGRPCAddress(address); err != nil {
+				return fmt.Errorf("%s check: %w", name, err)
+			}
+		}
+		if c.Path != "" {
+			return fmt.Errorf("%s check: grpc-health does not use a path, got %q", name, c.Path)
+		}
 	default:
 		return fmt.Errorf("%s check: unknown transport %q", name, c.Transport)
 	}
@@ -114,18 +130,31 @@ func validateCheck(name string, c probe.Check) error {
 }
 
 // validateLoopbackAddress requires localhost or a loopback IP, and a port,
-// so an http-loopback check never leaves the node. Other hostnames are
-// rejected because they could resolve to an address off the node.
-func validateLoopbackAddress(address string) error {
+// so a check never leaves the node. Other hostnames are rejected because they
+// could resolve to an address off the node.
+func validateLoopbackAddress(transport probe.TransportKind, address string) error {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return fmt.Errorf("http-loopback address %q must be host:port: %w", address, err)
+		return fmt.Errorf("%s address %q must be host:port: %w", transport, address, err)
 	}
 	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return fmt.Errorf("http-loopback address %q must use localhost or a loopback IP such as 127.0.0.1 or [::1]", address)
+		return fmt.Errorf("%s address %q must use localhost or a loopback IP such as 127.0.0.1 or [::1]", transport, address)
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return fmt.Errorf("http-loopback address %q has an invalid port", address)
+		return fmt.Errorf("%s address %q has an invalid port", transport, address)
+	}
+	return nil
+}
+
+// validateGRPCAddress requires a loopback host:port or unix:// with an
+// absolute socket path.
+func validateGRPCAddress(address string) error {
+	path, ok := strings.CutPrefix(address, unixScheme)
+	if !ok {
+		return validateLoopbackAddress(probe.TransportGRPCHealth, address)
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("grpc-health address %q must be unix:// followed by an absolute path", address)
 	}
 	return nil
 }
