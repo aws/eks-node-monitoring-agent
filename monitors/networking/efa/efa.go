@@ -28,6 +28,14 @@ const (
 	// https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-bus-pci
 	pciDevicesSysfsPath = "/sys/bus/pci/devices"
 	efaDriverName       = "efa"
+
+	// retransBytesPerSecond is the refill rate of the retrans_bytes bucket.
+	// The tracker spends one token per byte, so a refill of one token per
+	// second would let only about 1 B/s of retransmits through once the burst
+	// is used up. A retransmitted EFA packet is several KB, so the bucket
+	// refills at about one 8 KiB packet per second instead, in line with the
+	// one packet per second that retrans_pkts allows.
+	retransBytesPerSecond = rate.Limit(8 * 1024)
 )
 
 func NewEFASystem() *efaSystem {
@@ -73,7 +81,7 @@ func NewEFASystem() *efaSystem {
 				return &deviceCounterTracker{
 					name:        deviceName,
 					port:        port,
-					rateLimiter: rate.NewLimiter(rate.Every(time.Second), 1_000_000),
+					rateLimiter: rate.NewLimiter(retransBytesPerSecond, 1_000_000),
 				}
 			},
 			"retrans_pkts": func(deviceName, port string) *deviceCounterTracker {
@@ -290,19 +298,36 @@ func CountEFAPCIDevices() (EFAPCIDevices, error) {
 
 type deviceCounterTracker struct {
 	counterValue int
-	rateLimiter  *rate.Limiter
-	name         string
-	port         string
+	// seeded is set once the tracker has read the counter for the first
+	// time, so counterValue holds a real reading.
+	seeded      bool
+	rateLimiter *rate.Limiter
+	name        string
+	port        string
 }
 
 func (dct *deviceCounterTracker) Process(counterName string, counterValue int) []monitor.Condition {
+	return dct.process(counterName, counterValue, time.Now())
+}
+
+func (dct *deviceCounterTracker) process(counterName string, counterValue int, now time.Time) []monitor.Condition {
+	// hardware counters count from boot (or from the last driver reload), not
+	// from when the agent started. the first reading only sets the baseline,
+	// otherwise everything counted before the agent started would look like
+	// a burst on the first poll.
+	if !dct.seeded {
+		dct.counterValue = counterValue
+		dct.seeded = true
+		return nil
+	}
+
 	// update the current counter value after the check is complete
 	defer func() { dct.counterValue = counterValue }()
 
 	// only propagated errors onces they burst over an expected threshold.
 	// we might expect that slow creep in errors is not fatal, so this
 	// mechanism is used while we dont have an authoritative approach.
-	if delta := counterValue - dct.counterValue; !dct.rateLimiter.AllowN(time.Now(), delta) {
+	if delta := counterValue - dct.counterValue; !dct.rateLimiter.AllowN(now, delta) {
 		return []monitor.Condition{
 			reasons.EFAErrorMetric.
 				Builder().

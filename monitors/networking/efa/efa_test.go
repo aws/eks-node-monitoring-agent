@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -64,16 +65,77 @@ func TestEFASystem(t *testing.T) {
 				SetupDeviceCounter(t, "foo", 1, metricName, 1_000_000_000)
 
 				efaSystem := NewEFASystem()
+				// the first poll only records what the counter held when the
+				// agent started.
 				conditions, err := efaSystem.HardwareCounters(context.TODO())
+				assert.NoError(t, err)
+				assert.Len(t, conditions, 0)
+
+				SetupDeviceCounter(t, "foo", 1, metricName, 2_000_000_000)
+				conditions, err = efaSystem.HardwareCounters(context.TODO())
 				assert.NoError(t, err)
 				assert.Len(t, conditions, 1)
 				assert.Equal(t, conditions[0], monitor.Condition{
 					Reason:   "EFAErrorMetric",
-					Message:  fmt.Sprintf("%s increased from %d to %d for device:port [%s:%d]", metricName, 0, 1_000_000_000, "foo", 1),
+					Message:  fmt.Sprintf("%s increased from %d to %d for device:port [%s:%d]", metricName, 1_000_000_000, 2_000_000_000, "foo", 1),
 					Severity: monitor.SeverityWarning,
 				})
 			})
 		}
+	})
+}
+
+func TestDeviceCounterTracker(t *testing.T) {
+	newTracker := func(counterName string) *deviceCounterTracker {
+		return NewEFASystem().counterConstructors[counterName]("foo", "1")
+	}
+
+	t.Run("FirstReadingIsBaseline", func(t *testing.T) {
+		tracker := newTracker("retrans_bytes")
+		now := time.Now()
+		// a counter that has grown well past the burst since boot.
+		assert.Empty(t, tracker.process("retrans_bytes", 50_000_000, now))
+		assert.Empty(t, tracker.process("retrans_bytes", 50_000_100, now.Add(time.Second)))
+	})
+
+	t.Run("RetransBytesSustainedLowRate", func(t *testing.T) {
+		// a few retransmitted packets per second, every second, for an hour.
+		// this is far below the one packet per second that retrans_pkts
+		// tolerates, so retrans_bytes should not report it either.
+		const bytesPerSecond = 4_000
+		tracker := newTracker("retrans_bytes")
+		start := time.Now()
+		value := 0
+		assert.Empty(t, tracker.process("retrans_bytes", value, start))
+		for i := 1; i <= 3600; i++ {
+			value += bytesPerSecond
+			if conditions := tracker.process("retrans_bytes", value, start.Add(time.Duration(i)*time.Second)); len(conditions) > 0 {
+				t.Fatalf("unexpected condition after %ds at %d B/s: %v", i, bytesPerSecond, conditions)
+			}
+		}
+	})
+
+	t.Run("RetransBytesSustainedHighRate", func(t *testing.T) {
+		// a sustained rate well above the refill rate still reports once the
+		// burst is used up.
+		const bytesPerSecond = 100_000
+		tracker := newTracker("retrans_bytes")
+		start := time.Now()
+		value := 0
+		assert.Empty(t, tracker.process("retrans_bytes", value, start))
+		reported := false
+		for i := 1; i <= 60 && !reported; i++ {
+			value += bytesPerSecond
+			reported = len(tracker.process("retrans_bytes", value, start.Add(time.Duration(i)*time.Second))) > 0
+		}
+		assert.True(t, reported, "expected retrans_bytes to report a sustained %d B/s", bytesPerSecond)
+	})
+
+	t.Run("RetransBytesBurst", func(t *testing.T) {
+		tracker := newTracker("retrans_bytes")
+		now := time.Now()
+		assert.Empty(t, tracker.process("retrans_bytes", 0, now))
+		assert.Len(t, tracker.process("retrans_bytes", 2_000_000, now.Add(time.Second)), 1)
 	})
 }
 
