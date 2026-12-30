@@ -255,7 +255,7 @@ NetworkingReady:
     Template: 'IPAMDNotRunning'
     DefaultSeverity: 'Fatal'
     Description: >-
-      The Amazon VPC CNI process was not found to be running.
+      The Amazon VPC CNI's ipamd is not running or is not answering its health check.
   IPAMDRepeatedlyRestart:
     Template: 'IPAMDRepeatedlyRestart'
     DefaultSeverity: 'Warning'

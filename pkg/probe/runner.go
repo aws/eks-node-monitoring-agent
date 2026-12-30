@@ -36,6 +36,9 @@ type Runner struct {
 	now       func() time.Time
 	newTicker func(ctx context.Context, d time.Duration) <-chan time.Time
 
+	// resultFilter is nil unless set by WithResultFilter.
+	resultFilter ResultFilter
+
 	startedAt time.Time
 	liveness  *checkState
 	// readiness is nil when the spec has no readiness check.
@@ -65,11 +68,23 @@ type checkState struct {
 	streakStartedInGrace bool
 }
 
+// ResultFilter can replace a check's result before the runner applies it.
+type ResultFilter func(ctx context.Context, check probe.Check, result Result) Result
+
+// Option configures a Runner.
+type Option func(*Runner)
+
+// WithResultFilter runs f on every check result, so a caller can turn a result
+// into Unknown when node state the transport cannot see explains it.
+func WithResultFilter(f ResultFilter) Option {
+	return func(r *Runner) { r.resultFilter = f }
+}
+
 // NewRunner validates the spec and returns a Runner that emits through the
 // given manager. A check's failure severity defaults to its reason's severity
 // from reasons.yaml when the check does not set one; the recovery threshold
 // defaults to 1 when the spec does not set one.
-func NewRunner(spec probe.Spec, mgr monitor.Manager, log logr.Logger) (*Runner, error) {
+func NewRunner(spec probe.Spec, mgr monitor.Manager, log logr.Logger, opts ...Option) (*Runner, error) {
 	if err := Validate(spec); err != nil {
 		return nil, err
 	}
@@ -92,6 +107,9 @@ func NewRunner(spec probe.Spec, mgr monitor.Manager, log logr.Logger) (*Runner, 
 	}
 	if spec.Checks.Readiness != nil {
 		r.readiness = newCheckState(readinessCheck, *spec.Checks.Readiness)
+	}
+	for _, opt := range opts {
+		opt(r)
 	}
 	return r, nil
 }
@@ -245,6 +263,9 @@ func (r *Runner) do(ctx context.Context, cs *checkState) Result {
 		return Result{Outcome: OutcomeUnknown, Detail: fmt.Sprintf("no transport %q", cs.check.Transport)}
 	}
 	result := transport.Do(ctx, cs.check)
+	if r.resultFilter != nil {
+		result = r.resultFilter(ctx, cs.check, result)
+	}
 	if result.Detail != "" {
 		result.Detail = fmt.Sprintf("%s %s check: %s", r.spec.Subsystem, cs.name, result.Detail)
 	}

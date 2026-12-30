@@ -39,5 +39,6 @@ func NewTransports() map[probe.TransportKind]Transport {
 	return map[probe.TransportKind]Transport{
 		probe.TransportHTTPLoopback: NewHTTPLoopbackTransport(),
 		probe.TransportSystemdDBus:  NewSystemdDBusTransport(),
+		probe.TransportGRPCHealth:   NewGRPCHealthTransport(),
 	}
 }
