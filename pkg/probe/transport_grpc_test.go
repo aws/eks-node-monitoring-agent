@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,6 +69,32 @@ func closedTCPAddress(t *testing.T) string {
 	listener, address := listenTCP(t)
 	listener.Close()
 	return address
+}
+
+// neverAnswer accepts connections on listener and never writes to them.
+func neverAnswer(t *testing.T, listener net.Listener) {
+	t.Helper()
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		listener.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			conn.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
 }
 
 func grpcCheck(address, fallback string) probe.Check {
@@ -141,23 +168,7 @@ func TestGRPCHealthTransport(t *testing.T) {
 			name: "server accepts but never answers",
 			check: func(t *testing.T) probe.Check {
 				listener, address := listenTCP(t)
-				conns := make(chan net.Conn, 10)
-				t.Cleanup(func() {
-					listener.Close()
-					close(conns)
-					for conn := range conns {
-						conn.Close()
-					}
-				})
-				go func() {
-					for {
-						conn, err := listener.Accept()
-						if err != nil {
-							return
-						}
-						conns <- conn
-					}
-				}()
+				neverAnswer(t, listener)
 				return grpcCheck(address, "")
 			},
 			want:        OutcomeUnhealthy,
@@ -173,7 +184,19 @@ func TestGRPCHealthTransport(t *testing.T) {
 			want: OutcomeHealthy,
 		},
 		{
-			name: "fallback serving when the address is not serving",
+			name: "fallback serving when the socket file was left behind",
+			check: func(t *testing.T) probe.Check {
+				primary, address := listenUnix(t)
+				primary.(*net.UnixListener).SetUnlinkOnClose(false)
+				primary.Close()
+				listener, fallback := listenTCP(t)
+				healthServer(t, listener, serving)
+				return grpcCheck(address, fallback)
+			},
+			want: OutcomeHealthy,
+		},
+		{
+			name: "fallback not asked when the server at the address is not serving",
 			check: func(t *testing.T) probe.Check {
 				primary, address := listenUnix(t)
 				healthServer(t, primary, notServing)
@@ -181,7 +204,20 @@ func TestGRPCHealthTransport(t *testing.T) {
 				healthServer(t, listener, serving)
 				return grpcCheck(address, fallback)
 			},
-			want: OutcomeHealthy,
+			want:        OutcomeUnhealthy,
+			wantDetails: []string{"NOT_SERVING"},
+		},
+		{
+			name: "fallback not asked when the server at the address hangs",
+			check: func(t *testing.T) probe.Check {
+				primary, address := listenUnix(t)
+				neverAnswer(t, primary)
+				listener, fallback := listenTCP(t)
+				healthServer(t, listener, serving)
+				return grpcCheck(address, fallback)
+			},
+			want:        OutcomeUnhealthy,
+			wantDetails: []string{"DeadlineExceeded"},
 		},
 		{
 			name: "fallback not needed",

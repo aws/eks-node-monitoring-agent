@@ -20,9 +20,11 @@ import (
 const nonAutoIPAMDFailureThreshold = 10
 
 // ipamd serves gRPC on a Unix socket from VPC CNI v1.23.0, and on loopback TCP
-// before that.
+// before that. aws-node mounts the socket's directory from /var/run, but the
+// path uses /run: where /var/run is an absolute link to /run, as on Ubuntu, a
+// path through it under the host root would resolve inside this agent's pod.
 const (
-	ipamdGRPCSocketPath    = "/var/run/aws-node/ipamd.sock"
+	ipamdGRPCSocketPath    = "/run/aws-node/ipamd.sock"
 	ipamdGRPCLegacyAddress = "127.0.0.1:50051"
 )
 

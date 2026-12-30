@@ -96,10 +96,10 @@ type Check struct {
 	// http-loopback or a service unit name such as "ipamd.service" for
 	// systemd-dbus.
 	Address string `json:"address"`
-	// FallbackAddress is a second grpc-health target, tried when the server
-	// at Address does not report SERVING. Either one reporting SERVING is
-	// healthy. Use it for an agent that serves at different addresses in
-	// different versions.
+	// FallbackAddress is a second grpc-health target, tried only when
+	// nothing listens at Address: no socket file, or a refused connection.
+	// Use it for an agent that serves at different addresses in different
+	// versions.
 	FallbackAddress string `json:"fallbackAddress,omitempty"`
 	// Path is the HTTP request path, e.g. "/healthz". Required for
 	// http-loopback and must be empty for the other transports.

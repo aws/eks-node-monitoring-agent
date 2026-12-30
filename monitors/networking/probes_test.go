@@ -2,6 +2,7 @@ package networking
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -9,6 +10,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	apiprobe "github.com/aws/eks-node-monitoring-agent/api/probe"
 	"github.com/aws/eks-node-monitoring-agent/pkg/config"
@@ -47,7 +51,7 @@ func TestIPAMDProbeSpec_NonAuto(t *testing.T) {
 	}
 	want := apiprobe.Check{
 		Transport:       apiprobe.TransportGRPCHealth,
-		Address:         "unix:///var/run/aws-node/ipamd.sock",
+		Address:         "unix:///run/aws-node/ipamd.sock",
 		FallbackAddress: "127.0.0.1:50051",
 		ReasonOnFail:    "IPAMDNotRunning",
 	}
@@ -69,8 +73,44 @@ func TestIPAMDProbeSpec_NonAutoSocketUnderHostRoot(t *testing.T) {
 	t.Setenv(config.HOST_ROOT_ENV, "/host")
 	mon := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{}))
 	spec, _ := mon.ipamdProbeSpec()
-	if got := spec.Checks.Liveness.Address; got != "unix:///host/var/run/aws-node/ipamd.sock" {
+	if got := spec.Checks.Liveness.Address; got != "unix:///host/run/aws-node/ipamd.sock" {
 		t.Errorf("address = %q, want the socket under the host root", got)
+	}
+}
+
+// TestIPAMDProbeSpec_ReachesSocketUnderHostRoot builds a host root where
+// /var/run is an absolute link to /run, as on Ubuntu, and asks the spec's
+// socket for health through the real transport.
+func TestIPAMDProbeSpec_ReachesSocketUnderHostRoot(t *testing.T) {
+	root, err := os.MkdirTemp("", "hostroot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if err := os.MkdirAll(filepath.Join(root, "run", "aws-node"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "var"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/run", filepath.Join(root, "var", "run")); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", filepath.Join(root, "run", "aws-node", "ipamd.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	t.Setenv(config.HOST_ROOT_ENV, root)
+	spec, _ := NewNetworkingMonitor(WithRuntimeContext(&config.RuntimeContext{})).ipamdProbeSpec()
+	check := spec.Checks.Liveness
+	check.FallbackAddress = ""
+	if result := probe.NewGRPCHealthTransport().Do(context.Background(), check); result.Outcome != probe.OutcomeHealthy {
+		t.Fatalf("outcome = %q (%s), want Healthy from the socket under the host root", result.Outcome, result.Detail)
 	}
 }
 

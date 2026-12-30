@@ -2,8 +2,12 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -20,9 +24,11 @@ const (
 )
 
 // GRPCHealthTransport executes checks as calls to the standard gRPC health
-// service. The server reporting SERVING at the check's address, or else at
-// its fallback address, is healthy. Anything else, including nothing
-// listening or a call that times out, is unhealthy.
+// service. The server at the check's address reporting SERVING is healthy.
+// The fallback address is asked only when nothing listens at the address, so
+// a server there that hangs or is not serving stays unhealthy. Anything other
+// than SERVING, including nothing listening or a call that times out, is
+// unhealthy.
 type GRPCHealthTransport struct {
 	timeout time.Duration
 }
@@ -34,9 +40,9 @@ func NewGRPCHealthTransport() *GRPCHealthTransport {
 }
 
 func (t *GRPCHealthTransport) Do(ctx context.Context, check probe.Check) Result {
-	detail, healthy := t.serving(ctx, check.Address)
-	if !healthy && check.FallbackAddress != "" && ctx.Err() == nil {
-		fallbackDetail, fallbackHealthy := t.serving(ctx, check.FallbackAddress)
+	detail, healthy, nothingListening := t.serving(ctx, check.Address)
+	if nothingListening && check.FallbackAddress != "" && ctx.Err() == nil {
+		fallbackDetail, fallbackHealthy, _ := t.serving(ctx, check.FallbackAddress)
 		healthy = fallbackHealthy
 		detail += "; " + fallbackDetail
 	}
@@ -49,26 +55,41 @@ func (t *GRPCHealthTransport) Do(ctx context.Context, check probe.Check) Result 
 	return Result{Outcome: OutcomeUnhealthy, Detail: detail}
 }
 
-// serving asks the server at address for its overall health, and returns
-// why it is not serving when it is not.
-func (t *GRPCHealthTransport) serving(ctx context.Context, address string) (string, bool) {
-	target := address
-	if !strings.HasPrefix(address, unixScheme) {
-		target = "passthrough:///" + address
+// serving asks the server at address for its overall health. When it is not
+// serving, it returns why, and whether that is because nothing listens there.
+func (t *GRPCHealthTransport) serving(ctx context.Context, address string) (detail string, healthy, nothingListening bool) {
+	network, dialAddress := "tcp", address
+	if path, ok := strings.CutPrefix(address, unixScheme); ok {
+		network, dialAddress = "unix", path
 	}
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var mu sync.Mutex
+	var dialErr error
+	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, network, dialAddress)
+		mu.Lock()
+		dialErr = err
+		mu.Unlock()
+		return conn, err
+	}
+	conn, err := grpc.NewClient("passthrough:///localhost",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(dial))
 	if err != nil {
-		return fmt.Sprintf("%s: %v", address, err), false
+		return fmt.Sprintf("%s: %v", address, err), false, false
 	}
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 	resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
 	if err != nil {
-		return fmt.Sprintf("%s: %v", address, err), false
+		mu.Lock()
+		defer mu.Unlock()
+		absent := errors.Is(dialErr, syscall.ENOENT) || errors.Is(dialErr, syscall.ECONNREFUSED)
+		return fmt.Sprintf("%s: %v", address, err), false, absent
 	}
 	if status := resp.GetStatus(); status != healthpb.HealthCheckResponse_SERVING {
-		return fmt.Sprintf("%s: %s", address, status), false
+		return fmt.Sprintf("%s: %s", address, status), false, false
 	}
-	return "", true
+	return "", true, false
 }
