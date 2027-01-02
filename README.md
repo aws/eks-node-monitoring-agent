@@ -16,6 +16,8 @@ The agent runs as a DaemonSet on each node and monitors for issues across severa
 
 For each category, the agent applies a dedicated `NodeCondition` to worker nodes (e.g., `KernelReady`, `NetworkingReady`, `StorageReady`, `AcceleratedHardwareReady`). These conditions integrate with Amazon EKS node auto repair to automatically remediate unhealthy nodes.
 
+For per-device Neuron error counts and a Grafana dashboard, see [Neuron device health](./docs/neuron-health.md).
+
 ## Project Layout
 
 ```

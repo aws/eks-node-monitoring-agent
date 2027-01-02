@@ -3,6 +3,7 @@ package neuron
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	"github.com/aws/eks-node-monitoring-agent/api/monitor"
 	"github.com/aws/eks-node-monitoring-agent/api/monitor/resource"
@@ -47,8 +48,14 @@ func (n *neuronMonitor) Register(ctx context.Context, mgr monitor.Manager) error
 }
 
 func (n *neuronMonitor) handleNeuron(line string) error {
+	if !strings.Contains(line, "NEURON_HW_ERR=") {
+		return nil
+	}
+	// Count reports even if notifying the manager fails. Metrics must never
+	// expand the set of conditions that can trigger node repair.
+	recordHardwareError(line)
 	for _, rule := range n.getNeuronMonitorRules() {
-		if matches := rule.regex.FindStringSubmatch(line); matches != nil {
+		if rule.regex.MatchString(line) {
 			if err := n.manager.Notify(context.Background(), rule.condition); err != nil {
 				return err
 			}

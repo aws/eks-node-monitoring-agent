@@ -1,0 +1,410 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "title": "EKS · Neuron device health",
+  "uid": "eks-nma-neuron",
+  "tags": [
+    "eks",
+    "neuron"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "cluster",
+        "type": "textbox",
+        "label": "Cluster (regex)",
+        "query": ".*",
+        "current": {
+          "text": ".*",
+          "value": ".*"
+        }
+      },
+      {
+        "name": "node",
+        "type": "textbox",
+        "label": "Node (regex)",
+        "query": ".*",
+        "current": {
+          "text": ".*",
+          "value": ".*"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "bargauge",
+      "title": "Devices with error reports",
+      "description": "Distinct device indices since agent startup. Missing IDs are excluded. An empty panel means no identified errors or no data.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count by (cluster, node, instance_type) (group by (cluster, node, instance_type, neuron_device_index) (neuron_hardware_errors_total{cluster=~\"$cluster\",node=~\"$node\",neuron_device_index!=\"unknown\"} > 0))",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": false
+      }
+    },
+    {
+      "id": 2,
+      "type": "bargauge",
+      "title": "Reports by recovery category",
+      "description": "All reports since agent startup, including unknown device IDs. Categories are diagnostic and do not trigger repair.",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, repair_action) (neuron_hardware_errors_total{cluster=~\"$cluster\",node=~\"$node\"})",
+          "legendFormat": "{{cluster}} · {{repair_action}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Error reports by device and type",
+      "description": "Cumulative reports since this agent started. Unknown means no usable nd-id.",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, node, instance_type, neuron_device_index, error_type) (neuron_hardware_errors_total{cluster=~\"$cluster\",node=~\"$node\"})",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}} · device {{neuron_device_index}} · {{error_type}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Error bursts by device",
+      "description": "Estimated new reports over the previous five minutes. A series needs two samples to estimate an increase.",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, node, instance_type, neuron_device_index) (increase(neuron_hardware_errors_total{cluster=~\"$cluster\",node=~\"$node\"}[5m]))",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}} · device {{neuron_device_index}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Error reports by instance type",
+      "description": "Five-minute increase summed over devices, nodes and error types.",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, instance_type) (increase(neuron_hardware_errors_total{cluster=~\"$cluster\",node=~\"$node\"}[5m]))",
+          "legendFormat": "{{cluster}} · {{instance_type}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "bargauge",
+      "title": "Currently unhealthy devices",
+      "description": "Requires Neuron Observer. Counts unhealthy devices on nodes with a health reading. Unknown state is excluded.",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster, node, instance_type) (neuron_device_health_state{cluster=~\"$cluster\",node=~\"$node\",health_state=\"unhealthy\"}) or 0 * sum by (cluster, node, instance_type) (neuron_device_health_state{cluster=~\"$cluster\",node=~\"$node\",health_state=\"healthy\"})",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": false
+      }
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Active fabric and link faults",
+      "description": "Requires Neuron Observer. Each series indicates an active fault, not a count of repeated reports.",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster, node, instance_type, neuron_device_index, component) (neuron_device_unhealthy_component{cluster=~\"$cluster\",node=~\"$node\",component=~\"fabric_error|link_.*\"})",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}} · device {{neuron_device_index}} · {{component}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": false
+      }
+    },
+    {
+      "id": 8,
+      "type": "bargauge",
+      "title": "Current findings and recovery actions",
+      "description": "Requires Neuron Observer. A device may have multiple findings.",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster, node, instance_type, neuron_device_index, finding, recovery_action) (neuron_device_finding{cluster=~\"$cluster\",node=~\"$node\"})",
+          "legendFormat": "{{cluster}} / {{node}} · {{instance_type}} · device {{neuron_device_index}} · {{finding}} · {{recovery_action}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": false
+      }
+    }
+  ]
+}
